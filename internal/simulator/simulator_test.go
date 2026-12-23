@@ -100,3 +100,15 @@ func TestFormatRuntime(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceNameIn(t *testing.T) {
+	root := t.TempDir()
+	writeDevice(t, root, "AAA", "iPhone 17 Clone 1", "com.apple.CoreSimulator.SimRuntime.iOS-26-0", 1, 10)
+	name := DeviceNameIn(root)
+	if got := name("AAA"); got != "iPhone 17 Clone 1 (iOS 26.0)" {
+		t.Errorf("name(AAA) = %q", got)
+	}
+	if got := name("MISSING"); got != "MISSING" {
+		t.Errorf("name(MISSING) = %q, want the UDID", got)
+	}
+}

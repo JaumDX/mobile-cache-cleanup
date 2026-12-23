@@ -129,3 +129,46 @@ func readProperties(path string) (map[string]string, error) {
 	}
 	return props, nil
 }
+
+// AVD is one emulator definition: a <name>.avd folder (its disk images and
+// settings) next to a <name>.ini file that points to it.
+type AVD struct {
+	Name     string // the folder name without ".avd", e.g. "Pixel_9_API_36"
+	Display  string // e.g. "Pixel 9 API 36"; falls back to Name
+	Path     string // the .avd folder
+	IniPath  string // the .ini file next to it
+	ImageRel string // system image used, keyed like SystemImage.Rel
+	Running  bool   // a lock file says the emulator is running
+}
+
+// ListAVDs returns the emulators in avdDir. A missing avdDir means none.
+func ListAVDs(avdDir string) ([]AVD, error) {
+	dirs, err := filepath.Glob(filepath.Join(avdDir, "*.avd"))
+	if err != nil {
+		return nil, err
+	}
+	var avds []AVD
+	for _, dir := range dirs {
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			continue
+		}
+		name := strings.TrimSuffix(filepath.Base(dir), ".avd")
+		avd := AVD{
+			Name:    name,
+			Display: name,
+			Path:    dir,
+			IniPath: filepath.Join(avdDir, name+".ini"),
+		}
+		if props, err := readProperties(filepath.Join(dir, "config.ini")); err == nil {
+			avd.Display = cmp.Or(props["avd.ini.displayname"], name)
+			sysdir := filepath.ToSlash(filepath.Clean(props["image.sysdir.1"]))
+			avd.ImageRel, _ = strings.CutPrefix(sysdir, "system-images/")
+		}
+		// The emulator holds this lock while it runs.
+		if _, err := os.Stat(filepath.Join(dir, "hardware-qemu.ini.lock")); err == nil {
+			avd.Running = true
+		}
+		avds = append(avds, avd)
+	}
+	return avds, nil
+}

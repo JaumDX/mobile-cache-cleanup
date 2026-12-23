@@ -14,15 +14,17 @@ Layout:
 - `main.go`: entry point. Sets up the context, builds the sources and starts the TUI. Keep it thin.
 - `internal/cleanup`: the `Source` interface (a cache location: `Scan`, `Delete`) and `Item`.
   `Defaults(home)` lists the locations shown, grouped by platform (`Group`: Flutter, iOS, Android).
-  `Folder` is the generic source whose items are a folder's direct children (`WithPrefix` limits
-  it to children with a given name prefix). `Simulators` and `SimRuntimes` adapt `internal/simulator`; `SystemImages` adapts `internal/android`.
+  `Folder` is the generic source: items are the entries a fixed depth below one root (`NewFolder`)
+  or several labelled roots (`NewFolderSet`). Options: `WithPrefix` (name filter), `WithDepth`,
+  `WithDisplayName`, `WithWarning` (on every item), `WithNewestWarning` (on the highest version). `Simulators` and `SimRuntimes` adapt `internal/simulator`; `SystemImages` and `Emulators` adapt `internal/android`.
   `Paths` carries the machine-specific folders (home, Android SDK, AVD folder) that `main.go` resolves.
 - `internal/tui`: Bubble Tea model (`tui.go`: state and keys) and rendering (`view.go`).
   The only package that imports Charm libraries. It only talks to `cleanup.Source`.
 - `internal/simulator`: finds Xcode simulator devices (reads `device.plist`) and runtimes
   (`simctl runtime list -j`), and deletes both via `simctl`.
-- `internal/android`: finds the Android SDK, its emulator system images, and which AVDs use them.
-- `internal/diskusage`: measures directory sizes (allocated blocks, like `du`) and formats bytes.
+- `internal/android`: finds the Android SDK, its emulator system images, and the emulators (AVDs).
+- `internal/diskusage`: measures directory sizes (allocated blocks, like `du`, subfolders in parallel)
+  and formats bytes.
 
 To add a cache location: if "delete a child folder" is right for it, add a `cleanup.NewFolder(...)`
 line to the right platform group in `Defaults`. If its folder also holds things that are not caches
@@ -82,6 +84,11 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
   then removes parent folders only if they are empty.
 - Simulator runtimes live in system-managed storage: never touch their files, only `simctl runtime delete <UUID>`.
 - A `Folder` with `WithPrefix` neither lists nor deletes children outside the prefix.
+- `Folder.Delete` only removes an entry exactly `depth` levels below one of its roots, then removes
+  parent folders only if empty, never the root itself.
+- `Emulators.Delete` only removes a `<name>.avd` folder directly in the AVD folder, plus `<name>.ini`.
+- When deleting something loses data that cannot be rebuilt (archives, current IDE settings),
+  mark it with `WithWarning` / `WithNewestWarning` so it shows in the list and the confirmation.
 - Scans check that a location exists before walking it, and report a missing one as `ErrNotFound`.
 - Report what would be or was removed, and the space reclaimed.
 

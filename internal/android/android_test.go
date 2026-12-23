@@ -89,3 +89,31 @@ func TestAVDUsage(t *testing.T) {
 		t.Errorf("AVDUsage(missing) = %v, %v; want empty, nil", got, err)
 	}
 }
+
+func TestListAVDs(t *testing.T) {
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "Pixel_9.avd", "config.ini"), "avd.ini.displayname=Pixel 9\nimage.sysdir.1=system-images/android-36.1/google_apis_playstore/arm64-v8a/\n")
+	write(t, filepath.Join(dir, "Pixel_9.avd", "hardware-qemu.ini.lock"), "")
+	write(t, filepath.Join(dir, "Pixel_9.ini"), "path=x\n")
+	write(t, filepath.Join(dir, "Bare.avd", "userdata.img"), "x")
+
+	got, err := ListAVDs(dir)
+	if err != nil {
+		t.Fatalf("ListAVDs: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d AVDs, want 2", len(got))
+	}
+	bare, pixel := got[0], got[1]
+	if bare.Display != "Bare" || bare.Running || bare.ImageRel != "" {
+		t.Errorf("Bare = %+v", bare)
+	}
+	if pixel.Display != "Pixel 9" || !pixel.Running || pixel.ImageRel != "android-36.1/google_apis_playstore/arm64-v8a" ||
+		pixel.IniPath != filepath.Join(dir, "Pixel_9.ini") {
+		t.Errorf("Pixel 9 = %+v", pixel)
+	}
+
+	if got, err := ListAVDs(filepath.Join(dir, "missing")); err != nil || len(got) != 0 {
+		t.Errorf("ListAVDs(missing) = %v, %v", got, err)
+	}
+}

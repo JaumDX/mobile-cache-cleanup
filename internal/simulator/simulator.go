@@ -135,3 +135,20 @@ func formatRuntime(id string) string {
 	}
 	return platform + " " + strings.ReplaceAll(version, "-", ".")
 }
+
+// DeviceNameIn returns a function that names the device folder with the given
+// UDID in dir from its device.plist, e.g. "iPhone 17 Pro (iOS 26.0)". It falls
+// back to the UDID. Use it for device sets other than the default one, such
+// as XCTestDevices.
+func DeviceNameIn(dir string) func(udid string) string {
+	return func(udid string) string {
+		info, err := readDevicePlist(filepath.Join(dir, udid, "device.plist"))
+		if err != nil || info["name"] == "" {
+			return udid
+		}
+		if rt := formatRuntime(info["runtime"]); rt != "" {
+			return fmt.Sprintf("%s (%s)", info["name"], rt)
+		}
+		return info["name"]
+	}
+}

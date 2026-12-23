@@ -2,6 +2,7 @@ package diskusage
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -59,5 +60,64 @@ func TestFormat(t *testing.T) {
 		if got := Format(tt.in); got != tt.want {
 			t.Errorf("Format(%d) = %q, want %q", tt.in, got, tt.want)
 		}
+	}
+}
+
+func TestDirSizeSingleFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, make([]byte, 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DirSize(context.Background(), path)
+	if err != nil || got < 8192 {
+		t.Errorf("DirSize(file) = %d, %v; want at least 8192", got, err)
+	}
+}
+
+func TestDirSizeDoesNotFollowSymlinks(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	root := filepath.Join(base, "root")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(target, "big"), make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := DirSize(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got >= 1<<20 {
+		t.Errorf("DirSize = %d: followed the symlink into a 1 MiB folder", got)
+	}
+}
+
+func TestDirSizeManyFolders(t *testing.T) {
+	root := t.TempDir()
+	const dirs, files, size = 40, 5, 4096
+	for d := range dirs {
+		for f := range files {
+			p := filepath.Join(root, fmt.Sprintf("%02d", d), "nested", fmt.Sprintf("%d", f))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, make([]byte, size), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	got, err := DirSize(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(dirs * files * size); got < want {
+		t.Errorf("DirSize = %d, want at least %d", got, want)
 	}
 }

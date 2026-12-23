@@ -382,3 +382,51 @@ func TestViewFitsWindow(t *testing.T) {
 		}
 	}
 }
+
+// TestRealDefaultsFit renders the real list of locations. Scan results are
+// injected, so nothing touches the disk or runs xcrun.
+func TestRealDefaultsFit(t *testing.T) {
+	home := t.TempDir()
+	groups := cleanup.Defaults(cleanup.Paths{Home: home, AndroidSDK: home + "/sdk", AVD: home + "/avd"})
+	m := New(context.Background(), groups)
+	m = update(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
+	for i := range m.cats {
+		msg := scanDoneMsg{cat: i, err: cleanup.ErrNotFound}
+		if i%2 == 0 {
+			msg = scanDoneMsg{cat: i, items: []cleanup.Item{
+				{ID: "x", Name: "An item with a fairly long name to truncate", Detail: "today", Path: "/x", Size: 1_000_000, Warning: "current version"},
+			}}
+		}
+		m = update(t, m, msg)
+	}
+
+	// Walk through every location and select its items; the screen must fit each time.
+	seen := make(map[string]bool)
+	for range m.cats {
+		m = press(t, m, "a")
+		seen[m.label(m.cur)] = true
+		assertFits(t, m, 80, 20)
+		if view := screen(m); !strings.Contains(view, "▸ "+truncate(m.cats[m.cur].src.Name(), 17)) {
+			t.Errorf("highlighted %s not visible in sidebar:\n%s", m.label(m.cur), view)
+		}
+		m = press(t, m, "tab")
+	}
+	if len(seen) != len(m.cats) {
+		t.Errorf("visited %d locations, want %d", len(seen), len(m.cats))
+	}
+	m = press(t, m, "d")
+	assertFits(t, m, 80, 20)
+}
+
+func assertFits(t *testing.T, m Model, w, h int) {
+	t.Helper()
+	lines := strings.Split(m.View().Content, "\n")
+	if len(lines) > h {
+		t.Errorf("%s: %d lines, want at most %d", m.label(m.cur), len(lines), h)
+	}
+	for i, l := range lines {
+		if lw := lipgloss.Width(l); lw > w {
+			t.Errorf("%s: line %d is %d wide: %q", m.label(m.cur), i, lw, ansi.Strip(l))
+		}
+	}
+}

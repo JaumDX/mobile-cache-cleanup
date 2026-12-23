@@ -4,42 +4,71 @@ package diskusage
 import (
 	"context"
 	"fmt"
-	"io/fs"
+	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 )
 
 // DirSize returns the disk space used by everything under root, in bytes.
 // It counts allocated blocks where the platform reports them (like du),
 // so sparse and compressed files are not overstated. Symlinks are not followed.
 // Files that disappear or cannot be read during the walk are skipped.
+//
+// Subfolders are measured in parallel, which matters for caches made of
+// hundreds of thousands of small files, like the Dart analysis cache.
 func DirSize(ctx context.Context, root string) (int64, error) {
-	var total int64
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if path == root {
-				return err
-			}
-			// Unreadable or vanished entries are common in caches; skip them.
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			// The entry vanished between listing and stat; skip it.
-			return nil
-		}
-		total += allocatedSize(info)
-		return nil
-	})
+	info, err := os.Lstat(root)
 	if err != nil {
 		return 0, fmt.Errorf("measure %s: %w", root, err)
 	}
-	return total, nil
+	if !info.IsDir() {
+		return allocatedSize(info), nil
+	}
+
+	var total atomic.Int64
+	total.Add(allocatedSize(info))
+	var wg sync.WaitGroup
+	workers := make(chan struct{}, runtime.NumCPU())
+
+	var walk func(dir string)
+	walk = func(dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return // unreadable or vanished folders are common in caches; skip them
+		}
+		for _, e := range entries {
+			if ctx.Err() != nil {
+				return
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue // vanished between listing and stat
+			}
+			total.Add(allocatedSize(info))
+			if !e.IsDir() { // symlinks to folders are not folders here, so they are not followed
+				continue
+			}
+			sub := filepath.Join(dir, e.Name())
+			select {
+			case workers <- struct{}{}:
+				wg.Go(func() {
+					defer func() { <-workers }()
+					walk(sub)
+				})
+			default:
+				walk(sub) // all workers busy: do it on this goroutine
+			}
+		}
+	}
+	walk(root)
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return 0, fmt.Errorf("measure %s: %w", root, err)
+	}
+	return total.Load(), nil
 }
 
 // Format renders a byte count for humans using decimal units (kB, MB, GB),

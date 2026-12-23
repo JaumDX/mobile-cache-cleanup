@@ -227,3 +227,152 @@ func TestDefaults(t *testing.T) {
 		t.Errorf("groups = %s, want Flutter,iOS,Android", got)
 	}
 }
+
+func TestFolderListsHiddenItems(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, ".analysis-driver", "f"), 4096)
+	writeFile(t, filepath.Join(root, ".DS_Store"), 10)
+
+	items, err := NewFolder("Dart analysis cache", root).Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(items) != 1 || items[0].Name != ".analysis-driver" {
+		t.Errorf("items = %+v, want only .analysis-driver", items)
+	}
+}
+
+func TestFolderSet(t *testing.T) {
+	base := t.TempDir()
+	ios := filepath.Join(base, "iOS DeviceSupport")
+	watch := filepath.Join(base, "watchOS DeviceSupport")
+	tv := filepath.Join(base, "tvOS DeviceSupport") // missing: skipped, not an error
+	writeFile(t, filepath.Join(ios, "18.2 (22C152)", "f"), 64*1024)
+	writeFile(t, filepath.Join(watch, "11.2 (22S99)", "f"), 4096)
+
+	f := NewFolderSet("Device support", []Root{{"iOS", ios}, {"watchOS", watch}, {"tvOS", tv}})
+	if f.Path() != base {
+		t.Errorf("Path = %q, want the common parent %q", f.Path(), base)
+	}
+	items, err := f.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(items) != 2 || items[0].Name != "iOS · 18.2 (22C152)" || items[1].Name != "watchOS · 11.2 (22S99)" {
+		t.Fatalf("items = %+v", items)
+	}
+	if items[0].ID == items[1].ID {
+		t.Errorf("IDs must be unique across roots")
+	}
+	if err := f.Delete(context.Background(), items[1]); err != nil {
+		t.Fatalf("Delete from second root: %v", err)
+	}
+	if _, err := os.Stat(watch); err != nil {
+		t.Errorf("second root itself was removed: %v", err)
+	}
+
+	empty := NewFolderSet("None", []Root{{"a", filepath.Join(base, "x")}, {"b", filepath.Join(base, "y")}})
+	if _, err := empty.Scan(context.Background()); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Scan with no existing roots = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFolderSetPathAcrossBranches(t *testing.T) {
+	f := NewFolderSet("Spread", []Root{{"a", "/Users/me/Library/x"}, {"b", "/opt/y"}})
+	if got := f.Path(); got != "/" {
+		t.Errorf("Path = %q, want /", got)
+	}
+}
+
+func TestFolderDepth(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "2026-12-01", "MyApp 1-12-26, 10.15.xcarchive", "dSYMs", "f"), 4096)
+	writeFile(t, filepath.Join(root, "2026-12-01", "MyApp 1-12-26, 18.02.xcarchive", "f"), 4096)
+	writeFile(t, filepath.Join(root, "2026-11-02", "Other 2-11-26, 09.00.xcarchive", "f"), 4096)
+
+	f := NewFolder("Archives", root, WithDepth(2), WithDisplayName(ArchiveName), WithWarning("has dSYMs"))
+	items, err := f.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("Scan returned %d items, want 3 archives", len(items))
+	}
+	for _, it := range items {
+		if strings.HasSuffix(it.Name, ".xcarchive") || it.Warning != "has dSYMs" {
+			t.Errorf("item = %+v, want name without .xcarchive and the warning", it)
+		}
+	}
+
+	// Removing the only archive of a day also removes the empty day folder; the root stays.
+	var other Item
+	for _, it := range items {
+		if strings.HasPrefix(it.Name, "Other") {
+			other = it
+		}
+	}
+	if err := f.Delete(context.Background(), other); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "2026-11-02")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("empty date folder left behind")
+	}
+	if _, err := os.Stat(root); err != nil {
+		t.Errorf("root was removed: %v", err)
+	}
+
+	// A day folder (depth 1) or a file inside an archive (depth 3) is refused.
+	for _, p := range []string{
+		filepath.Join(root, "2026-12-01"),
+		filepath.Join(root, "2026-12-01", "MyApp 1-12-26, 10.15.xcarchive", "dSYMs"),
+	} {
+		if err := f.Delete(context.Background(), Item{Path: p}); err == nil {
+			t.Errorf("Delete(%q) = nil, want refusal", p)
+		}
+	}
+}
+
+func TestFolderNewestWarning(t *testing.T) {
+	root := t.TempDir()
+	for _, v := range []string{"AndroidStudio2025.9", "AndroidStudio2025.10", "AndroidStudio2024.3.2"} {
+		writeFile(t, filepath.Join(root, v, "f"), 10)
+	}
+	writeFile(t, filepath.Join(root, "GoogleUpdater", "f"), 10)
+
+	f := NewFolder("Studio data", root, WithPrefix("AndroidStudio"), WithNewestWarning("current version"))
+	items, err := f.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("Scan returned %d items, want 3 (GoogleUpdater excluded)", len(items))
+	}
+	for _, it := range items {
+		want := ""
+		if it.ID == "AndroidStudio2025.10" {
+			want = "current version"
+		}
+		if it.Warning != want {
+			t.Errorf("%s warning = %q, want %q", it.ID, it.Warning, want)
+		}
+	}
+}
+
+func TestCompareVersions(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want int // sign
+	}{
+		{"AndroidStudio2025.10", "AndroidStudio2025.9", 1},
+		{"AndroidStudio2025.1.3", "AndroidStudio2026.1.1", -1},
+		{"29.0.14206865", "27.2.12479018", 1},
+		{"1.0", "1.0.1", -1},
+		{"v01", "v1", 0},
+	}
+	for _, tt := range tests {
+		got := compareVersions(tt.a, tt.b)
+		if (got > 0) != (tt.want > 0) || (got < 0) != (tt.want < 0) {
+			t.Errorf("compareVersions(%q, %q) = %d, want sign %d", tt.a, tt.b, got, tt.want)
+		}
+	}
+}

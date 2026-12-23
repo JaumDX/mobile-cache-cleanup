@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"mobile-cache-cleanup/internal/diskusage"
+	"mobile-cache-cleanup/internal/simulator"
 )
 
 // ErrNotFound is returned by Source.Scan when the location does not exist
@@ -63,24 +64,48 @@ type Paths struct {
 func Defaults(p Paths) []Group {
 	home := p.Home
 	lib := filepath.Join(home, "Library")
-	gradle := filepath.Join(home, ".gradle")
+	xcode := filepath.Join(lib, "Developer", "Xcode")
 	devices := filepath.Join(lib, "Developer", "CoreSimulator", "Devices")
+	testDevices := filepath.Join(lib, "Developer", "XCTestDevices")
+	gradle := filepath.Join(home, ".gradle")
+
 	return []Group{
 		{Name: "Flutter", Sources: []Source{
 			NewFolder("Pub cache", filepath.Join(home, ".pub-cache")),
+			NewFolder("Dart analysis", filepath.Join(home, ".dartServer")),
 		}},
 		{Name: "iOS", Sources: []Source{
 			NewSimulators(devices),
 			NewSimRuntimes(devices),
-			NewFolder("DerivedData", filepath.Join(lib, "Developer", "Xcode", "DerivedData"), WithDisplayName(DerivedDataName)),
-			NewFolder("SwiftUI Previews", filepath.Join(lib, "Developer", "Xcode", "UserData", "Previews")),
+			NewFolderSet("Device support", []Root{
+				{Label: "iOS", Path: filepath.Join(xcode, "iOS DeviceSupport")},
+				{Label: "watchOS", Path: filepath.Join(xcode, "watchOS DeviceSupport")},
+				{Label: "tvOS", Path: filepath.Join(xcode, "tvOS DeviceSupport")},
+			}),
+			NewFolder("DerivedData", filepath.Join(xcode, "DerivedData"), WithDisplayName(DerivedDataName)),
+			// Archives/<date>/<name>.xcarchive. They hold the dSYMs needed to symbolicate crash reports.
+			NewFolder("Archives", filepath.Join(xcode, "Archives"),
+				WithDepth(2), WithDisplayName(ArchiveName), WithWarning("has dSYMs")),
+			NewFolder("SwiftUI Previews", filepath.Join(xcode, "UserData", "Previews")),
+			NewFolder("Swift packages", filepath.Join(lib, "Caches", "org.swift.swiftpm")),
 			NewFolder("CocoaPods cache", filepath.Join(lib, "Caches", "CocoaPods")),
 			NewFolder("CocoaPods home", filepath.Join(home, ".cocoapods")),
+			NewFolder("Documentation", filepath.Join(xcode, "DocumentationCache")),
+			NewFolder("Test devices", testDevices, WithDisplayName(simulator.DeviceNameIn(testDevices))),
+			NewFolder("Simulator caches", filepath.Join(lib, "Developer", "CoreSimulator", "Caches")),
 		}},
 		{Name: "Android", Sources: []Source{
-			// ~/Library/Caches/Google also holds Chrome's cache: only AndroidStudio* is ours.
 			NewSystemImages(p.AndroidSDK, p.AVD),
-			NewFolder("Android Studio", filepath.Join(lib, "Caches", "Google"), WithPrefix("AndroidStudio")),
+			NewEmulators(p.AVD),
+			NewFolder("NDK versions", filepath.Join(p.AndroidSDK, "ndk")),
+			// ~/Library/Caches/Google also holds Chrome's cache: only AndroidStudio* is ours.
+			NewFolder("Studio caches", filepath.Join(lib, "Caches", "Google"), WithPrefix("AndroidStudio")),
+			// Settings and logs of every Android Studio version ever installed. The newest
+			// is probably the one in use: deleting its settings resets the IDE.
+			NewFolderSet("Studio settings", []Root{
+				{Label: "settings", Path: filepath.Join(lib, "Application Support", "Google")},
+				{Label: "logs", Path: filepath.Join(lib, "Logs", "Google")},
+			}, WithPrefix("AndroidStudio"), WithNewestWarning("current version")),
 			NewFolder("Gradle caches", filepath.Join(gradle, "caches")),
 			NewFolder("Gradle wrapper", filepath.Join(gradle, "wrapper", "dists")),
 			NewFolder("Gradle daemon", filepath.Join(gradle, "daemon")),
