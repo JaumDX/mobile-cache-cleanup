@@ -29,9 +29,7 @@ Layout:
 To add a cache location: if "delete a child folder" is right for it, add a `cleanup.NewFolder(...)`
 line to the right platform group in `Defaults`. If its folder also holds things that are not caches
 (like `~/Library/Caches/Google`, which also holds Chrome), use `WithPrefix`. If it needs special listing or a tool's own delete command (like simulators),
-write a new `Source`, with tool-specific code in its own package. See ADR 0004.
-
-Architecture decisions live in [`docs/adr/`](docs/adr/). Read them before making structural changes.
+write a new `Source`, with tool-specific code in its own package.
 
 ## Commands
 
@@ -51,10 +49,9 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
   [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments).
 - TUI uses Bubble Tea **v2** (`charm.land/bubbletea/v2`, `charm.land/bubbles/v2`, `charm.land/lipgloss/v2`).
   Do not use v1 import paths or v1 APIs: `View()` returns `tea.View`, keys arrive as `tea.KeyPressMsg`,
-  alt screen is set with `view.AltScreen = true`. See ADR 0002.
+  alt screen is set with `view.AltScreen = true`.
 - Never block in `Update`: run scans and other slow work in a `tea.Cmd` that returns a message.
-- Prefer the standard library. Add a third-party dependency only when it clearly earns its place,
-  and record why in an ADR.
+- Prefer the standard library. Add a third-party dependency only when it clearly earns its place.
 - Keep `main.go` thin: parse flags, wire things up, call into packages under `internal/`.
 - Errors: return them, don't panic. Wrap with context using `fmt.Errorf("...: %w", err)`.
   Handle each error once (log *or* return, not both).
@@ -73,7 +70,7 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
 - Never delete anything outside a known, explicitly listed cache location.
 - Nothing is deleted by default. In the TUI, deletion needs an explicit selection *and* a
   confirmation prompt that states how much will be removed and only accepts `y`.
-  A future non-interactive mode must be dry-run unless given an explicit flag. See ADR 0003.
+  A future non-interactive mode must be dry-run unless given an explicit flag.
 - Prefer the owning tool's own delete command over removing files (e.g. `xcrun simctl delete <UDID>`
   for simulators), and validate every argument before passing it on (simctl also accepts `all`).
 - Tests must never perform real deletions outside `t.TempDir()`. TUI tests use a fake
@@ -91,13 +88,3 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
   mark it with `WithWarning` / `WithNewestWarning` so it shows in the list and the confirmation.
 - Scans check that a location exists before walking it, and report a missing one as `ErrNotFound`.
 - Report what would be or was removed, and the space reclaimed.
-
-## ADRs
-
-Write an ADR in `docs/adr/` for any decision that is hard to reverse or that a future
-contributor would ask "why?" about (new dependency, package layout, deletion strategy, CLI framework).
-
-- File name: `NNNN-short-title.md`, numbered sequentially.
-- Copy [`docs/adr/template.md`](docs/adr/template.md).
-- Never rewrite an accepted ADR. To change a decision, write a new one and mark the old one
-  `Superseded by NNNN`.
