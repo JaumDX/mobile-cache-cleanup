@@ -1,0 +1,11 @@
+# Binaries
+/mobile-cache-cleanup
+/bin/
+*.exe
+*.test
+*.out
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
