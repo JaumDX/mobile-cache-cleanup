@@ -10,7 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"mobile-cache-cleanup/internal/simulator"
+	"mobile-cache-cleanup/internal/cleanup"
 	"mobile-cache-cleanup/internal/tui"
 )
 
@@ -25,12 +25,12 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	dir, err := simulator.DefaultDevicesDir()
+	home, err := os.UserHomeDir()
 	if err != nil {
-		return err
+		return fmt.Errorf("find home directory: %w", err)
 	}
 
-	if _, err := tea.NewProgram(tui.New(ctx, dir, simulator.Delete)).Run(); err != nil {
+	if _, err := tea.NewProgram(tui.New(ctx, cleanup.Defaults(home))).Run(); err != nil {
 		return fmt.Errorf("run tui: %w", err)
 	}
 	return nil

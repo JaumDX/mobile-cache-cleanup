@@ -8,35 +8,65 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"mobile-cache-cleanup/internal/simulator"
+	"mobile-cache-cleanup/internal/cleanup"
 )
 
-// fakeDeleter records which UDIDs it was asked to delete. It never touches
-// real simulators.
-type fakeDeleter struct {
-	calls []string
-	fail  map[string]error
+// fakeSource is an in-memory cleanup.Source. It records deletions and never
+// touches the filesystem or real simulators.
+type fakeSource struct {
+	name    string
+	items   []cleanup.Item
+	scanErr error
+	fail    map[string]error
+	deleted []string
 }
 
-func (f *fakeDeleter) delete(_ context.Context, udid string) error {
-	f.calls = append(f.calls, udid)
-	return f.fail[udid]
+func (f *fakeSource) Name() string { return f.name }
+func (f *fakeSource) Path() string { return "/fake/" + f.name }
+
+func (f *fakeSource) Scan(context.Context) ([]cleanup.Item, error) {
+	if f.scanErr != nil {
+		return nil, f.scanErr
+	}
+	return slices.Clone(f.items), nil
 }
 
-var testDevices = []simulator.Device{
-	{UDID: "AAAAAAAA-0000-0000-0000-000000000001", Name: "iPhone 18 Pro", Runtime: "iOS 27.2", Size: 3_400_000_000},
-	{UDID: "AAAAAAAA-0000-0000-0000-000000000002", Name: "iPad Air", Runtime: "iOS 27.2", Size: 18_300_000},
-	{UDID: "AAAAAAAA-0000-0000-0000-000000000003", Name: "Apple Watch", Runtime: "watchOS 27.0", Size: 8_200, Booted: true},
+func (f *fakeSource) Delete(_ context.Context, it cleanup.Item) error {
+	f.deleted = append(f.deleted, it.ID)
+	return f.fail[it.ID]
 }
 
-// newLoadedModel returns a model that has finished scanning testDevices.
-func newLoadedModel(t *testing.T, f *fakeDeleter) Model {
+// newFakes returns three locations: simulators, DerivedData, and a missing one.
+func newFakes() (sims, dd, missing *fakeSource) {
+	sims = &fakeSource{name: "Simulators", items: []cleanup.Item{
+		{ID: "SIM-1", Name: "iPhone 18 Pro", Detail: "iOS 27.2", Path: "/fake/sim/1", Size: 3_400_000_000},
+		{ID: "SIM-2", Name: "iPad Air", Detail: "iOS 27.2", Path: "/fake/sim/2", Size: 18_300_000},
+		{ID: "SIM-3", Name: "Apple Watch", Detail: "watchOS 27.0", Path: "/fake/sim/3", Size: 8_200, Warning: "running"},
+	}}
+	dd = &fakeSource{name: "DerivedData", items: []cleanup.Item{
+		{ID: "MyApp-abc", Name: "MyApp", Detail: "3 days ago", Path: "/fake/dd/MyApp-abc", Size: 1_200_000_000},
+		{ID: "Other-def", Name: "Other", Detail: "5 months ago", Path: "/fake/dd/Other-def", Size: 600_000_000},
+	}}
+	missing = &fakeSource{name: "CocoaPods cache", scanErr: cleanup.ErrNotFound}
+	return sims, dd, missing
+}
+
+// newLoadedModel returns a 120x40 model with every location scanned.
+func newLoadedModel(t *testing.T, sources ...*fakeSource) Model {
 	t.Helper()
-	m := New(context.Background(), t.TempDir(), f.delete)
+	srcs := make([]cleanup.Source, len(sources))
+	for i, s := range sources {
+		srcs[i] = s
+	}
+	m := New(context.Background(), srcs)
 	m = update(t, m, tea.WindowSizeMsg{Width: 120, Height: 40})
-	return update(t, m, scanDoneMsg{devices: slices.Clone(testDevices)})
+	for i := range srcs {
+		m = update(t, m, m.scan(i)())
+	}
+	return m
 }
 
 func update(t *testing.T, m Model, msg tea.Msg) Model {
@@ -59,8 +89,14 @@ func key(k string) tea.KeyPressMsg {
 		return tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
 	case "down":
 		return tea.KeyPressMsg{Code: tea.KeyDown}
-	case "esc":
-		return tea.KeyPressMsg{Code: tea.KeyEscape}
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "right":
+		return tea.KeyPressMsg{Code: tea.KeyRight}
+	case "left":
+		return tea.KeyPressMsg{Code: tea.KeyLeft}
+	case "enter":
+		return tea.KeyPressMsg{Code: tea.KeyEnter}
 	}
 	r := []rune(k)[0]
 	return tea.KeyPressMsg{Code: r, Text: k}
@@ -90,86 +126,124 @@ func runUntil[T any](t *testing.T, cmd tea.Cmd) T {
 	return zero
 }
 
-func TestSelectShowsSizeToDelete(t *testing.T) {
-	m := newLoadedModel(t, &fakeDeleter{})
+// screen renders the model as plain text.
+func screen(m Model) string { return ansi.Strip(m.View().Content) }
 
-	view := plain(m.View().Content)
-	if !strings.Contains(view, "[ ]") || !strings.Contains(view, "Nothing selected") {
-		t.Fatalf("initial view should show empty checkboxes and no selection:\n%s", view)
-	}
+func TestInitialScanStates(t *testing.T) {
+	sims, dd, missing := newFakes()
+	m := newLoadedModel(t, sims, dd, missing)
 
-	m = press(t, m, "space", "down", "space")
-	if got := len(m.selected); got != 2 {
-		t.Fatalf("selected %d devices, want 2", got)
+	view := screen(m)
+	for _, want := range []string{"Simulators", "3.4 GB", "DerivedData", "1.8 GB", "CocoaPods cache", "not found", "iPhone 18 Pro", "Nothing selected"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("view missing %q:\n%s", want, view)
+		}
 	}
-	view = plain(m.View().Content)
-	if !strings.Contains(view, "[x]") {
-		t.Errorf("view should show checked boxes:\n%s", view)
-	}
-	if !strings.Contains(view, "2 simulators selected") || !strings.Contains(view, "3.4 GB will be deleted") {
-		t.Errorf("view should describe the selection and its size:\n%s", view)
-	}
-
-	// Toggling again deselects.
-	m = press(t, m, "space")
-	if m.selected[testDevices[1].UDID] {
-		t.Error("second press of space should deselect the device")
+	if !strings.Contains(view, "5.2 GB in 2 locations") {
+		t.Errorf("header should total the locations found:\n%s", view)
 	}
 }
 
-func TestSelectAllToggles(t *testing.T) {
-	m := newLoadedModel(t, &fakeDeleter{})
-	m = press(t, m, "a")
-	if len(m.selected) != len(testDevices) {
-		t.Fatalf("after a: %d selected, want %d", len(m.selected), len(testDevices))
+func TestSwitchLocationKeepsCursor(t *testing.T) {
+	sims, dd, missing := newFakes()
+	m := newLoadedModel(t, sims, dd, missing)
+
+	m = press(t, m, "down", "down", "tab")
+	if m.cur != 1 {
+		t.Fatalf("after tab: cur = %d, want 1", m.cur)
 	}
-	m = press(t, m, "a")
-	if len(m.selected) != 0 {
-		t.Fatalf("after a twice: %d selected, want 0", len(m.selected))
+	if view := screen(m); !strings.Contains(view, "MyApp") || strings.Contains(view, "iPad Air") {
+		t.Errorf("DerivedData panel should be shown:\n%s", view)
+	}
+	m = press(t, m, "right")
+	if view := screen(m); !strings.Contains(view, "does not exist") {
+		t.Errorf("missing location should say so:\n%s", view)
+	}
+	m = press(t, m, "right") // wraps around to Simulators
+	if m.cur != 0 || m.table.Cursor() != 2 {
+		t.Errorf("back on Simulators: cur = %d cursor = %d, want 0 and 2", m.cur, m.table.Cursor())
+	}
+	m = press(t, m, "2")
+	if m.cur != 1 {
+		t.Errorf("after 2: cur = %d, want 1", m.cur)
 	}
 }
 
-func TestDeleteNeedsSelection(t *testing.T) {
-	m := newLoadedModel(t, &fakeDeleter{})
-	m = press(t, m, "d")
-	if m.mode != modeBrowse {
-		t.Fatalf("d with nothing selected: mode = %v, want browse", m.mode)
+func TestSelectAcrossLocations(t *testing.T) {
+	sims, dd, missing := newFakes()
+	m := newLoadedModel(t, sims, dd, missing)
+
+	m = press(t, m, "space", "tab", "a")
+	if got := len(m.selected); got != 3 {
+		t.Fatalf("selected %d items, want 3", got)
+	}
+	view := screen(m)
+	for _, want := range []string{
+		"3 items selected in 2 locations · 5.2 GB will be deleted",
+		"✓ 1 selected · 3.4 GB",
+		"✓ 2 selected · 1.8 GB",
+		"[x]",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("view missing %q:\n%s", want, view)
+		}
+	}
+
+	// a again clears only this location.
+	m = press(t, m, "a")
+	if len(m.selected) != 1 {
+		t.Errorf("after second a: %d selected, want 1 (simulator kept)", len(m.selected))
+	}
+}
+
+func TestMissingLocationIgnoresSelectKeys(t *testing.T) {
+	sims, dd, missing := newFakes()
+	m := newLoadedModel(t, sims, dd, missing)
+	m = press(t, m, "3", "space", "a", "d")
+	if len(m.selected) != 0 || m.mode != modeBrowse {
+		t.Errorf("missing location: selected = %d, mode = %v; want 0, browse", len(m.selected), m.mode)
 	}
 }
 
 func TestDeleteCanBeCancelled(t *testing.T) {
-	f := &fakeDeleter{}
-	m := newLoadedModel(t, f)
-	m = press(t, m, "space", "d")
+	sims, dd, missing := newFakes()
+	m := newLoadedModel(t, sims, dd, missing)
+	m = press(t, m, "space", "tab", "space", "d")
 	if m.mode != modeConfirm {
 		t.Fatalf("mode = %v, want confirm", m.mode)
 	}
-	if view := plain(m.View().Content); !strings.Contains(view, "Delete 1 simulator and free 3.4 GB?") {
-		t.Errorf("confirm prompt missing:\n%s", view)
+	view := screen(m)
+	for _, want := range []string{
+		"Delete 2 items and free 4.6 GB? This cannot be undone.",
+		"• Simulators: 1 item, 3.4 GB",
+		"• DerivedData: 1 item, 1.2 GB",
+	} {
+		if !strings.Contains(view, want) {
+			t.Errorf("confirm prompt missing %q:\n%s", want, view)
+		}
 	}
 
 	// Keys other than y must not confirm.
-	m = press(t, m, "d", "enter", "space")
+	m = press(t, m, "d", "enter", "space", "a")
 	if m.mode != modeConfirm {
 		t.Fatalf("unrelated keys changed mode to %v", m.mode)
 	}
-
 	m = press(t, m, "n")
 	if m.mode != modeBrowse {
 		t.Fatalf("after n: mode = %v, want browse", m.mode)
 	}
-	if len(f.calls) != 0 {
-		t.Fatalf("deleter called after cancel: %v", f.calls)
+	if len(sims.deleted)+len(dd.deleted) != 0 {
+		t.Fatalf("deleted after cancel: %v %v", sims.deleted, dd.deleted)
 	}
-	if len(m.selected) != 1 {
+	if len(m.selected) != 2 {
 		t.Errorf("cancel should keep the selection")
 	}
 }
 
 func TestConfirmDeletesOnlySelected(t *testing.T) {
-	f := &fakeDeleter{}
-	m := newLoadedModel(t, f)
-	m = press(t, m, "space", "down", "space", "d")
+	sims, dd, missing := newFakes()
+	m := newLoadedModel(t, sims, dd, missing)
+	m = press(t, m, "down", "space", "tab", "a", "d")
 
 	next, cmd := m.Update(key("y"))
 	m = next.(Model)
@@ -177,52 +251,79 @@ func TestConfirmDeletesOnlySelected(t *testing.T) {
 		t.Fatalf("after y: mode = %v, want deleting", m.mode)
 	}
 	done := runUntil[deleteDoneMsg](t, cmd)
-
-	want := []string{testDevices[0].UDID, testDevices[1].UDID}
-	if !slices.Equal(f.calls, want) {
-		t.Fatalf("deleted %v, want %v", f.calls, want)
+	if !slices.Equal(sims.deleted, []string{"SIM-2"}) {
+		t.Errorf("simulators deleted %v, want [SIM-2]", sims.deleted)
+	}
+	if !slices.Equal(dd.deleted, []string{"MyApp-abc", "Other-def"}) {
+		t.Errorf("DerivedData deleted %v, want both", dd.deleted)
+	}
+	if len(missing.deleted) != 0 {
+		t.Errorf("missing location deleted %v", missing.deleted)
 	}
 
 	m = update(t, m, done)
-	if m.mode != modeLoading {
-		t.Errorf("after deletion: mode = %v, want loading (rescan)", m.mode)
+	if m.mode != modeBrowse || len(m.selected) != 0 {
+		t.Errorf("after deletion: mode = %v, selected = %d; want browse, 0", m.mode, len(m.selected))
 	}
-	if len(m.selected) != 0 {
-		t.Errorf("selection should be cleared after deletion")
+	if m.cats[0].state != catScanning || m.cats[1].state != catScanning || m.cats[2].state != catMissing {
+		t.Errorf("only touched locations should rescan: states = %v %v %v",
+			m.cats[0].state, m.cats[1].state, m.cats[2].state)
 	}
-	if !strings.Contains(plain(m.status), "Deleted 2 simulators, freed 3.4 GB.") {
-		t.Errorf("status = %q", m.status)
+	if !strings.Contains(ansi.Strip(m.status), "Deleted 3 items, freed 1.8 GB.") {
+		t.Errorf("status = %q", ansi.Strip(m.status))
 	}
 }
 
 func TestDeleteReportsFailures(t *testing.T) {
-	boom := errors.New("device is booted")
-	f := &fakeDeleter{fail: map[string]error{testDevices[2].UDID: boom}}
-	m := newLoadedModel(t, f)
+	sims, dd, missing := newFakes()
+	sims.fail = map[string]error{"SIM-3": errors.New("device is booted")}
+	m := newLoadedModel(t, sims, dd, missing)
 	m = press(t, m, "a", "d")
-	if view := plain(m.View().Content); !strings.Contains(view, "running") {
+	if view := screen(m); !strings.Contains(view, "Apple Watch is running; deleting it may fail") {
 		t.Errorf("confirm prompt should warn about running simulators:\n%s", view)
 	}
 
 	next, cmd := m.Update(key("y"))
 	m = update(t, next.(Model), runUntil[deleteDoneMsg](t, cmd))
-
-	if !strings.Contains(plain(m.status), "Deleted 2 simulators") {
-		t.Errorf("status should report the successes: %q", m.status)
+	status := ansi.Strip(m.status)
+	if !strings.Contains(status, "Deleted 2 items") {
+		t.Errorf("status should report the successes: %q", status)
 	}
-	if !strings.Contains(plain(m.status), "Could not delete Apple Watch: device is booted") {
-		t.Errorf("status should report the failure: %q", m.status)
+	if !strings.Contains(status, "Could not delete Apple Watch (Simulators): device is booted") {
+		t.Errorf("status should report the failure: %q", status)
 	}
 }
 
 func TestRescanDropsVanishedSelections(t *testing.T) {
-	m := newLoadedModel(t, &fakeDeleter{})
-	m = press(t, m, "a")
-	m = update(t, m, scanDoneMsg{devices: slices.Clone(testDevices[:1])})
-	if len(m.selected) != 1 || !m.selected[testDevices[0].UDID] {
-		t.Errorf("selected = %v, want only the remaining device", m.selected)
+	sims, dd, missing := newFakes()
+	m := newLoadedModel(t, sims, dd, missing)
+	m = press(t, m, "a", "tab", "a")
+	sims.items = sims.items[:1]
+	m = update(t, m, m.scan(0)())
+	if len(m.selected) != 3 || !m.selected[selKey{0, "SIM-1"}] {
+		t.Errorf("selected = %v, want SIM-1 plus both DerivedData items", m.selected)
 	}
 }
 
-// plain strips terminal styling so tests can match on visible text.
-func plain(s string) string { return ansi.Strip(s) }
+func TestViewFitsWindow(t *testing.T) {
+	sizes := []struct{ w, h int }{{80, 20}, {100, 30}, {160, 50}}
+	for _, sz := range sizes {
+		sims, dd, missing := newFakes()
+		m := newLoadedModel(t, sims, dd, missing)
+		m = update(t, m, tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		for _, state := range []string{"browse", "confirm"} {
+			if state == "confirm" {
+				m = press(t, m, "a", "tab", "a", "d")
+			}
+			lines := strings.Split(m.View().Content, "\n")
+			if len(lines) > sz.h {
+				t.Errorf("%dx%d %s: %d lines, want at most %d", sz.w, sz.h, state, len(lines), sz.h)
+			}
+			for i, l := range lines {
+				if w := lipgloss.Width(l); w > sz.w {
+					t.Errorf("%dx%d %s: line %d is %d wide, want at most %d: %q", sz.w, sz.h, state, i, w, sz.w, ansi.Strip(l))
+				}
+			}
+		}
+	}
+}

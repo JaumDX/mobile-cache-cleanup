@@ -1,72 +1,96 @@
 // Package tui is the interactive terminal interface for mobile-cache-cleanup.
+//
+// The screen has a sidebar listing the cache locations (one per
+// cleanup.Source) and a panel with the items of the highlighted location.
+// Items can be selected across locations and deleted together after a
+// confirmation prompt.
 package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"charm.land/bubbles/v2/spinner"
 	"charm.land/bubbles/v2/table"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
+	"mobile-cache-cleanup/internal/cleanup"
 	"mobile-cache-cleanup/internal/diskusage"
-	"mobile-cache-cleanup/internal/simulator"
 )
-
-var (
-	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("212"))
-	dimStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
-	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
-	okStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
-	warnStyle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
-)
-
-// DeleteFunc deletes one simulator device. Production code passes
-// simulator.Delete; tests pass a fake.
-type DeleteFunc func(ctx context.Context, udid string) error
 
 // mode is what the screen is currently doing.
 type mode int
 
 const (
-	modeLoading  mode = iota // scanning and measuring
-	modeBrowse               // showing the table, selecting devices
+	modeBrowse   mode = iota // browsing locations and selecting items
 	modeConfirm              // asking the user to confirm deletion
 	modeDeleting             // deletion in progress
 )
 
-// scanDoneMsg carries the result of scanning the simulator devices folder.
-type scanDoneMsg struct {
-	devices []simulator.Device
-	err     error
-}
+// catState is the scan state of one location.
+type catState int
 
-// deleteFailure is one device that could not be deleted.
-type deleteFailure struct {
-	device simulator.Device
+const (
+	catScanning catState = iota
+	catReady
+	catMissing // the folder does not exist on this machine
+	catFailed
+)
+
+// category is one cache location and what its last scan found.
+type category struct {
+	src    cleanup.Source
+	state  catState
+	items  []cleanup.Item
 	err    error
+	total  int64
+	cursor int // remembered table cursor while another location is shown
 }
 
-// deleteDoneMsg carries the result of deleting the selected devices.
+// selKey identifies a selected item across locations.
+type selKey struct {
+	cat int
+	id  string
+}
+
+// target is an item queued for deletion.
+type target struct {
+	cat  int
+	item cleanup.Item
+}
+
+// scanDoneMsg carries the result of scanning one location.
+type scanDoneMsg struct {
+	cat   int
+	items []cleanup.Item
+	err   error
+}
+
+// deleteFailure is one item that could not be deleted.
+type deleteFailure struct {
+	target
+	err error
+}
+
+// deleteDoneMsg carries the result of deleting the selected items.
 type deleteDoneMsg struct {
-	deleted []simulator.Device
+	deleted []target
 	failed  []deleteFailure
 }
 
-// Model is the Bubble Tea model for the simulator screen.
+// Model is the Bubble Tea model for the whole screen.
 type Model struct {
 	ctx      context.Context
-	dir      string
-	deleteFn DeleteFunc
-
+	home     string // shown as ~ in paths
+	cats     []category
+	cur      int // highlighted location
+	selected map[selKey]bool
 	mode     mode
-	err      error  // scan error
-	status   string // result of the last deletion, shown in the footer
-	devices  []simulator.Device
-	selected map[string]bool // by UDID
-	total    int64
+	status   string // outcome of the last deletion
 
 	spinner spinner.Model
 	table   table.Model
@@ -74,69 +98,66 @@ type Model struct {
 	height  int
 }
 
-// New returns a model that scans the simulator devices in dir and deletes
-// the ones the user selects with deleteFn.
-func New(ctx context.Context, dir string, deleteFn DeleteFunc) Model {
-	return Model{
+// New returns a model for the given sources. Nothing is scanned until Init.
+func New(ctx context.Context, sources []cleanup.Source) Model {
+	cats := make([]category, len(sources))
+	for i, src := range sources {
+		cats[i] = category{src: src, state: catScanning}
+	}
+	m := Model{
 		ctx:      ctx,
-		dir:      dir,
-		deleteFn: deleteFn,
-		mode:     modeLoading,
-		selected: make(map[string]bool),
+		home:     homeDir(),
+		cats:     cats,
+		selected: make(map[selKey]bool),
 		spinner:  spinner.New(spinner.WithSpinner(spinner.Dot)),
 		table:    table.New(table.WithFocused(true)),
+		width:    100,
+		height:   30,
 	}
+	m.sync()
+	return m
 }
 
-// Init starts the spinner and the scan.
+// Init starts the spinner and scans every location concurrently.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.spinner.Tick, m.scan)
+	cmds := []tea.Cmd{m.spinner.Tick}
+	for i := range m.cats {
+		cmds = append(cmds, m.scan(i))
+	}
+	return tea.Batch(cmds...)
 }
 
-func (m Model) scan() tea.Msg {
-	devices, err := simulator.Scan(m.ctx, m.dir)
-	return scanDoneMsg{devices: devices, err: err}
-}
-
-// deleteSelected returns a command that deletes the selected devices one by one.
-func (m Model) deleteSelected() tea.Cmd {
-	targets := m.selectedDevices()
-	ctx, deleteFn := m.ctx, m.deleteFn
+// scan returns a command that scans location i.
+func (m Model) scan(i int) tea.Cmd {
+	ctx, src := m.ctx, m.cats[i].src
 	return func() tea.Msg {
-		var res deleteDoneMsg
-		for _, d := range targets {
-			if err := deleteFn(ctx, d.UDID); err != nil {
-				res.failed = append(res.failed, deleteFailure{device: d, err: err})
-				continue
-			}
-			res.deleted = append(res.deleted, d)
-		}
-		return res
+		items, err := src.Scan(ctx)
+		return scanDoneMsg{cat: i, items: items, err: err}
 	}
 }
 
-// selectedDevices returns the selected devices in table order.
-func (m Model) selectedDevices() []simulator.Device {
-	var out []simulator.Device
-	for _, d := range m.devices {
-		if m.selected[d.UDID] {
-			out = append(out, d)
+// busy reports whether anything is running that needs the spinner.
+func (m Model) busy() bool {
+	if m.mode == modeDeleting {
+		return true
+	}
+	for _, c := range m.cats {
+		if c.state == catScanning {
+			return true
 		}
 	}
-	return out
+	return false
 }
 
-// selectedSize returns the total size of the selected devices.
-func (m Model) selectedSize() int64 {
-	var n int64
-	for _, d := range m.selectedDevices() {
-		n += d.Size
-	}
-	return n
-}
-
-// Update handles keys, window resizes, scan and delete results.
+// Update handles a message and brings the table in line with the new state.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	next.sync()
+	return next, cmd
+}
+
+// update handles keys, window resizes, scan and delete results.
+func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		if msg.String() == "ctrl+c" {
@@ -145,53 +166,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch m.mode {
 		case modeConfirm:
 			return m.updateConfirm(msg)
-		case modeBrowse:
-			if next, cmd, handled := m.updateBrowse(msg); handled {
-				return next, cmd
-			}
-		case modeLoading:
-			if msg.String() == "q" || msg.String() == "esc" {
-				return m, tea.Quit
-			}
+		case modeDeleting:
+			// Ignore keys so a deletion is not cut short.
 			return m, nil
-		default:
-			// While deleting, ignore keys so a deletion is not cut short.
-			return m, nil
+		}
+		if next, cmd, handled := m.updateBrowse(msg); handled {
+			return next, cmd
 		}
 
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
-		m.layoutTable()
+		m.sync()
 		return m, nil
 
 	case scanDoneMsg:
-		m.mode = modeBrowse
-		m.err = msg.err
-		m.devices = msg.devices
-		m.total = 0
-		present := make(map[string]bool, len(m.devices))
-		for _, d := range m.devices {
-			m.total += d.Size
-			present[d.UDID] = true
-		}
-		// Drop selections for devices that no longer exist.
-		for udid := range m.selected {
-			if !present[udid] {
-				delete(m.selected, udid)
-			}
-		}
-		m.layoutTable()
+		m.applyScan(msg)
 		return m, nil
 
 	case deleteDoneMsg:
-		m.status = deleteSummary(msg)
-		clear(m.selected)
-		// Rescan so the table reflects what is really left on disk.
-		m.mode = modeLoading
-		return m, tea.Batch(m.spinner.Tick, m.scan)
+		return m.applyDelete(msg)
 
 	case spinner.TickMsg:
-		if m.mode != modeLoading && m.mode != modeDeleting {
+		if !m.busy() {
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -204,79 +200,220 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// updateBrowse handles keys while the table is shown. It reports whether it
-// handled the key; unhandled keys go to the table for navigation.
+// updateBrowse handles keys while browsing. It reports whether it handled
+// the key; unhandled keys go to the table for up/down navigation.
 func (m Model) updateBrowse(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
-	switch msg.String() {
+	switch k := msg.String(); k {
 	case "q", "esc":
 		return m, tea.Quit, true
-	case "r":
-		m.mode = modeLoading
-		m.err = nil
-		m.status = ""
-		return m, tea.Batch(m.spinner.Tick, m.scan), true
-	case "space", "x":
-		if i := m.table.Cursor(); i >= 0 && i < len(m.devices) {
-			udid := m.devices[i].UDID
-			if m.selected[udid] {
-				delete(m.selected, udid)
-			} else {
-				m.selected[udid] = true
-			}
-			m.refreshRows()
+	case "tab", "right", "l":
+		m.switchTo((m.cur + 1) % len(m.cats))
+		return m, nil, true
+	case "shift+tab", "left", "h":
+		m.switchTo((m.cur - 1 + len(m.cats)) % len(m.cats))
+		return m, nil, true
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+		if i := int(k[0] - '1'); i < len(m.cats) {
+			m.switchTo(i)
 		}
 		return m, nil, true
+	case "space", "x":
+		m.toggleCurrent()
+		return m, nil, true
 	case "a":
-		if len(m.selected) == len(m.devices) {
-			clear(m.selected)
-		} else {
-			for _, d := range m.devices {
-				m.selected[d.UDID] = true
-			}
-		}
-		m.refreshRows()
+		m.toggleAll()
 		return m, nil, true
 	case "d", "enter":
 		if len(m.selected) > 0 {
 			m.mode = modeConfirm
 			m.status = ""
+			m.sync()
 		}
 		return m, nil, true
+	case "r":
+		if m.busy() {
+			return m, nil, true
+		}
+		m.status = ""
+		cmds := []tea.Cmd{m.spinner.Tick}
+		for i := range m.cats {
+			m.cats[i].state = catScanning
+			cmds = append(cmds, m.scan(i))
+		}
+		return m, tea.Batch(cmds...), true
 	}
 	return m, nil, false
 }
 
 // updateConfirm handles the yes/no answer to the delete prompt.
-func (m Model) updateConfirm(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+func (m Model) updateConfirm(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y":
 		m.mode = modeDeleting
+		m.sync()
 		return m, tea.Batch(m.spinner.Tick, m.deleteSelected())
 	case "n", "N", "esc", "q":
 		m.mode = modeBrowse
+		m.sync()
 	}
 	// Any other key keeps the prompt open: deletion needs an explicit "y".
 	return m, nil
 }
 
-// deleteSummary describes the outcome of a deletion for the footer.
-func deleteSummary(res deleteDoneMsg) string {
-	var freed int64
-	for _, d := range res.deleted {
-		freed += d.Size
+// switchTo shows location i, remembering the cursor of the current one.
+func (m *Model) switchTo(i int) {
+	if i == m.cur {
+		return
 	}
-	var b strings.Builder
+	m.cats[m.cur].cursor = m.table.Cursor()
+	m.cur = i
+	m.sync()
+	m.table.SetCursor(m.cats[i].cursor)
+}
+
+// toggleCurrent selects or deselects the highlighted item.
+func (m *Model) toggleCurrent() {
+	c := m.cats[m.cur]
+	i := m.table.Cursor()
+	if c.state != catReady || i < 0 || i >= len(c.items) {
+		return
+	}
+	k := selKey{cat: m.cur, id: c.items[i].ID}
+	if m.selected[k] {
+		delete(m.selected, k)
+	} else {
+		m.selected[k] = true
+	}
+	m.sync()
+}
+
+// toggleAll selects every item in the current location, or clears them if
+// all are already selected.
+func (m *Model) toggleAll() {
+	c := m.cats[m.cur]
+	if c.state != catReady || len(c.items) == 0 {
+		return
+	}
+	all := true
+	for _, it := range c.items {
+		if !m.selected[selKey{m.cur, it.ID}] {
+			all = false
+			break
+		}
+	}
+	for _, it := range c.items {
+		k := selKey{m.cur, it.ID}
+		if all {
+			delete(m.selected, k)
+		} else {
+			m.selected[k] = true
+		}
+	}
+	m.sync()
+}
+
+// applyScan stores a scan result and drops selections that no longer exist.
+func (m *Model) applyScan(msg scanDoneMsg) {
+	c := &m.cats[msg.cat]
+	c.items, c.err, c.total = msg.items, msg.err, 0
+	switch {
+	case errors.Is(msg.err, cleanup.ErrNotFound):
+		c.state = catMissing
+	case msg.err != nil:
+		c.state = catFailed
+	default:
+		c.state = catReady
+	}
+	present := make(map[string]bool, len(c.items))
+	for _, it := range c.items {
+		c.total += it.Size
+		present[it.ID] = true
+	}
+	for k := range m.selected {
+		if k.cat == msg.cat && !present[k.id] {
+			delete(m.selected, k)
+		}
+	}
+	if msg.cat == m.cur {
+		m.sync()
+	}
+}
+
+// selectedTargets returns the selected items, grouped by location in screen order.
+func (m Model) selectedTargets() []target {
+	var out []target
+	for ci, c := range m.cats {
+		for _, it := range c.items {
+			if m.selected[selKey{ci, it.ID}] {
+				out = append(out, target{cat: ci, item: it})
+			}
+		}
+	}
+	return out
+}
+
+// deleteSelected returns a command that deletes the selected items one by one.
+func (m Model) deleteSelected() tea.Cmd {
+	targets := m.selectedTargets()
+	sources := make([]cleanup.Source, len(m.cats))
+	for i, c := range m.cats {
+		sources[i] = c.src
+	}
+	ctx := m.ctx
+	return func() tea.Msg {
+		var res deleteDoneMsg
+		for _, t := range targets {
+			if err := sources[t.cat].Delete(ctx, t.item); err != nil {
+				res.failed = append(res.failed, deleteFailure{target: t, err: err})
+				continue
+			}
+			res.deleted = append(res.deleted, t)
+		}
+		return res
+	}
+}
+
+// applyDelete reports a deletion and rescans the locations it touched.
+func (m Model) applyDelete(msg deleteDoneMsg) (Model, tea.Cmd) {
+	m.status = m.deleteSummary(msg)
+	clear(m.selected)
+	m.mode = modeBrowse
+
+	touched := make(map[int]bool)
+	for _, t := range msg.deleted {
+		touched[t.cat] = true
+	}
+	for _, f := range msg.failed {
+		touched[f.cat] = true
+	}
+	cmds := []tea.Cmd{m.spinner.Tick}
+	for i := range m.cats {
+		if touched[i] {
+			m.cats[i].state = catScanning
+			cmds = append(cmds, m.scan(i))
+		}
+	}
+	m.sync()
+	m.sync()
+	return m, tea.Batch(cmds...)
+}
+
+// deleteSummary describes the outcome of a deletion.
+func (m Model) deleteSummary(res deleteDoneMsg) string {
+	var freed int64
+	for _, t := range res.deleted {
+		freed += t.item.Size
+	}
+	var lines []string
 	if len(res.deleted) > 0 {
-		b.WriteString(okStyle.Render(fmt.Sprintf("Deleted %s, freed %s.",
-			plural(len(res.deleted), "simulator"), diskusage.Format(freed))))
+		lines = append(lines, okStyle.Render(fmt.Sprintf("✓ Deleted %s, freed %s.",
+			plural(len(res.deleted), "item"), diskusage.Format(freed))))
 	}
 	for _, f := range res.failed {
-		if b.Len() > 0 {
-			b.WriteString("\n")
-		}
-		b.WriteString(errStyle.Render(fmt.Sprintf("Could not delete %s: %v", displayName(f.device), f.err)))
+		lines = append(lines, errStyle.Render(fmt.Sprintf("✗ Could not delete %s (%s): %v",
+			f.item.Name, m.cats[f.cat].src.Name(), f.err)))
 	}
-	return b.String()
+	return strings.Join(lines, "\n")
 }
 
 func plural(n int, word string) string {
@@ -286,157 +423,25 @@ func plural(n int, word string) string {
 	return fmt.Sprintf("%d %ss", n, word)
 }
 
-func displayName(d simulator.Device) string {
-	if d.Name == "" {
-		return "(unknown device)"
+// homeDir returns the user's home folder, or "" if it is unknown.
+func homeDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
 	}
-	return d.Name
+	return home
 }
 
-const (
-	checkW   = 3
-	runtimeW = 14
-	sizeW    = 10
-	udidW    = 36
-)
-
-// layoutTable sizes the columns to the window and fills in the rows.
-func (m *Model) layoutTable() {
-	width := max(m.width, 60)
-	showUDID := width >= 100
-	// Each column has one cell of padding on both sides.
-	nameW := width - checkW - runtimeW - sizeW - 8
-	if showUDID {
-		nameW -= udidW + 2
+// tildify shows paths under the home folder as ~/...
+func (m Model) tildify(path string) string {
+	if m.home == "" {
+		return path
 	}
-	nameW = max(nameW, 16)
-
-	cols := []table.Column{
-		{Title: "", Width: checkW},
-		{Title: "Device", Width: nameW},
-		{Title: "Runtime", Width: runtimeW},
-		{Title: "Size", Width: sizeW},
+	if rel, err := filepath.Rel(m.home, path); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel == "." {
+			return "~"
+		}
+		return filepath.Join("~", rel)
 	}
-	if showUDID {
-		cols = append(cols, table.Column{Title: "UDID", Width: udidW})
-	}
-
-	// Clear rows before changing columns so the table never renders a row
-	// with more cells than columns; refreshRows restores the cursor.
-	cursor := m.table.Cursor()
-	m.table.SetRows(nil)
-	m.table.SetColumns(cols)
-	m.table.SetWidth(width)
-	m.table.SetHeight(max(m.height-footerHeight, 5))
-	m.refreshRows()
-	m.table.SetCursor(cursor)
-}
-
-// footerHeight is the number of lines reserved for the title and footer.
-const footerHeight = 9
-
-// refreshRows rebuilds the table rows (checkboxes, sizes) keeping the cursor in place.
-func (m *Model) refreshRows() {
-	showUDID := len(m.table.Columns()) == 5
-	rows := make([]table.Row, 0, len(m.devices))
-	for _, d := range m.devices {
-		check := "[ ]"
-		if m.selected[d.UDID] {
-			check = "[x]"
-		}
-		name := displayName(d)
-		if d.Booted {
-			name += " (running)"
-		}
-		size := fmt.Sprintf("%*s", sizeW, diskusage.Format(d.Size))
-		if d.Err != nil {
-			size = fmt.Sprintf("%*s", sizeW, "error")
-		}
-		row := table.Row{check, name, d.Runtime, size}
-		if showUDID {
-			row = append(row, d.UDID)
-		}
-		rows = append(rows, row)
-	}
-	cursor := m.table.Cursor()
-	m.table.SetRows(rows)
-	m.table.SetCursor(cursor)
-}
-
-// View renders the screen.
-func (m Model) View() tea.View {
-	var b strings.Builder
-	b.WriteString(titleStyle.Render("Simulator devices"))
-	b.WriteString("  " + dimStyle.Render(m.dir) + "\n\n")
-
-	switch {
-	case m.mode == modeLoading:
-		fmt.Fprintf(&b, "%s Measuring simulator devices…\n", m.spinner.View())
-		if m.status != "" {
-			b.WriteString("\n" + m.status + "\n")
-		}
-	case m.mode == modeDeleting:
-		n := len(m.selected)
-		fmt.Fprintf(&b, "%s Deleting %s…\n", m.spinner.View(), plural(n, "simulator"))
-	case m.err != nil:
-		b.WriteString(errStyle.Render("Error: "+m.err.Error()) + "\n")
-	case len(m.devices) == 0:
-		b.WriteString("No simulator devices found.\n")
-		if m.status != "" {
-			b.WriteString("\n" + m.status + "\n")
-		}
-	default:
-		b.WriteString(m.table.View() + "\n\n")
-		fmt.Fprintf(&b, "%s · %s total\n",
-			plural(len(m.devices), "device"), diskusage.Format(m.total))
-		b.WriteString(m.selectionLine() + "\n")
-		if m.status != "" {
-			b.WriteString(m.status + "\n")
-		}
-	}
-
-	b.WriteString("\n" + dimStyle.Render(m.helpLine()))
-
-	v := tea.NewView(b.String())
-	v.AltScreen = true
-	return v
-}
-
-// selectionLine describes the selection, or the confirmation prompt.
-func (m Model) selectionLine() string {
-	n := len(m.selected)
-	if n == 0 {
-		return dimStyle.Render("Nothing selected.")
-	}
-	size := diskusage.Format(m.selectedSize())
-	if m.mode == modeConfirm {
-		line := warnStyle.Render(fmt.Sprintf("Delete %s and free %s? This cannot be undone. [y/N]",
-			plural(n, "simulator"), size))
-		for _, d := range m.selectedDevices() {
-			if d.Booted {
-				line += "\n" + warnStyle.Render("Some selected simulators are running; deleting them may fail.")
-				break
-			}
-		}
-		return line
-	}
-	return fmt.Sprintf("%s selected · %s will be deleted",
-		plural(n, "simulator"), titleStyle.Render(size))
-}
-
-// helpLine lists the keys available in the current mode.
-func (m Model) helpLine() string {
-	switch m.mode {
-	case modeConfirm:
-		return "y delete · n cancel"
-	case modeBrowse:
-		if len(m.devices) > 0 {
-			return "↑/↓ move · space select · a all/none · d delete selected · r rescan · q quit"
-		}
-		return "r rescan · q quit"
-	case modeDeleting:
-		return "please wait…"
-	default:
-		return "q quit"
-	}
+	return path
 }

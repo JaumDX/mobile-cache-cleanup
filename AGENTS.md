@@ -11,13 +11,18 @@ Android (Gradle, AVD, build dirs), CocoaPods, and similar.
 
 Layout:
 
-- `main.go`: entry point. Sets up the context and starts the TUI. Keep it thin.
-- `internal/tui`: Bubble Tea model and views. The only package that imports Charm libraries.
-- `internal/simulator`: finds Xcode simulator devices and reads their `device.plist`.
+- `main.go`: entry point. Sets up the context, builds the sources and starts the TUI. Keep it thin.
+- `internal/cleanup`: the `Source` interface (a cache location: `Scan`, `Delete`) and `Item`.
+  `Defaults(home)` lists the locations shown, in order. `Folder` is the generic source whose items
+  are a folder's direct children. `Simulators` adapts `internal/simulator`.
+- `internal/tui`: Bubble Tea model (`tui.go`: state and keys) and rendering (`view.go`).
+  The only package that imports Charm libraries. It only talks to `cleanup.Source`.
+- `internal/simulator`: finds Xcode simulator devices, reads their `device.plist`, deletes via `simctl`.
 - `internal/diskusage`: measures directory sizes (allocated blocks, like `du`) and formats bytes.
 
-New cache sources (DerivedData, Gradle, pub cache, ...) get their own package under `internal/`,
-with no UI code in them.
+To add a cache location: if "delete a child folder" is right for it, add a `cleanup.NewFolder(...)`
+line to `Defaults`. If it needs special listing or a tool's own delete command (like simulators),
+write a new `Source`, with tool-specific code in its own package. See ADR 0004.
 
 Architecture decisions live in [`docs/adr/`](docs/adr/). Read them before making structural changes.
 
@@ -49,6 +54,11 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
 - Accept interfaces, return concrete types. Define interfaces where they are consumed, and keep them small.
 - Pass `context.Context` as the first parameter to anything that does I/O or may be slow.
 - Use table-driven tests. Use `t.TempDir()` for anything touching the filesystem; never touch real user caches in tests.
+- With `strings.Builder`, write each piece with its own `WriteString` call instead of
+  concatenating (`b.WriteString(x); b.WriteString("\n")`, not `b.WriteString(x + "\n")`),
+  and use `fmt.Fprintf(&b, ...)` instead of `b.WriteString(fmt.Sprintf(...))`.
+- TUI layout must fit the window: `TestViewFitsWindow` checks several sizes. Keep it passing
+  when changing what is drawn.
 - Names: short, clear, no stutter (`cache.Scanner`, not `cache.CacheScanner`). Exported identifiers need doc comments.
 
 ## Safety rules (this tool deletes files)
@@ -59,9 +69,11 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
   A future non-interactive mode must be dry-run unless given an explicit flag. See ADR 0003.
 - Prefer the owning tool's own delete command over removing files (e.g. `xcrun simctl delete <UDID>`
   for simulators), and validate every argument before passing it on (simctl also accepts `all`).
-- Tests must never perform real deletions. Inject the delete function and use a fake
-  (see `tui.DeleteFunc`); test validation helpers directly, never the real delete call.
-- Resolve and validate paths before deleting (no following symlinks out of the target, no empty or root paths).
+- Tests must never perform real deletions outside `t.TempDir()`. TUI tests use a fake
+  `cleanup.Source`. Test validation helpers directly, never `simulator.Delete`.
+- `Folder.Delete` only removes a direct child of its root (never the root, a parent, a deeper path
+  or a relative path). Symlinked children are removed as links; their targets are left alone.
+- Scans check that a location exists before walking it, and report a missing one as `ErrNotFound`.
 - Report what would be or was removed, and the space reclaimed.
 
 ## ADRs

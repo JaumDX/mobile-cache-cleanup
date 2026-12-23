@@ -32,15 +32,6 @@ type Device struct {
 // stateBooted is the CoreSimulator device state value for a running simulator.
 const stateBooted = "3"
 
-// DefaultDevicesDir returns ~/Library/Developer/CoreSimulator/Devices.
-func DefaultDevicesDir() (string, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("find home directory: %w", err)
-	}
-	return filepath.Join(home, "Library", "Developer", "CoreSimulator", "Devices"), nil
-}
-
 // Scan lists every device folder in dir, reads its device.plist and measures its size.
 // Devices are returned largest first. Sizes are measured concurrently.
 func Scan(ctx context.Context, dir string) ([]Device, error) {
