@@ -288,7 +288,7 @@ func TestDeleteReportsFailures(t *testing.T) {
 	sims.fail = map[string]error{"SIM-3": errors.New("device is booted")}
 	m := newLoadedModel(t, sims, dd, missing)
 	m = press(t, m, "a", "d")
-	if view := screen(m); !strings.Contains(view, "Deleting may fail for Apple Watch (running)") {
+	if view := screen(m); !strings.Contains(view, "Check before deleting: Apple Watch (running)") {
 		t.Errorf("confirm prompt should warn about running simulators:\n%s", view)
 	}
 
@@ -314,7 +314,7 @@ func TestRescanDropsVanishedSelections(t *testing.T) {
 	}
 }
 
-// fullGroups mirrors cleanup.Defaults: 3 platforms, 10 locations.
+// fullGroups mirrors cleanup.Defaults: 3 platforms, 12 locations.
 func fullGroups() []cleanup.Group {
 	sims, dd, _ := newFakes()
 	folder := func(name string) *fakeSource {
@@ -323,10 +323,14 @@ func fullGroups() []cleanup.Group {
 		}}
 	}
 	missing := func(name string) *fakeSource { return &fakeSource{name: name, scanErr: cleanup.ErrNotFound} }
+	runtimes := &fakeSource{name: "Runtimes", items: []cleanup.Item{
+		{ID: "RT-1", Name: "iOS 27.2", Detail: "build 24B8117", Size: 8_315_434_484, Warning: "used by 11 simulators"},
+		{ID: "RT-2", Name: "watchOS 27.0", Detail: "build 24R362", Size: 3_814_435_665, Warning: "used by 8 simulators"},
+	}}
 	return []cleanup.Group{
 		{Name: "Flutter", Sources: []cleanup.Source{folder("Pub cache")}},
-		{Name: "iOS", Sources: []cleanup.Source{sims, dd, folder("SwiftUI Previews"), missing("CocoaPods cache"), missing("CocoaPods home")}},
-		{Name: "Android", Sources: []cleanup.Source{missing("Android Studio"), folder("Gradle caches"), folder("Gradle wrapper"), folder("Gradle daemon")}},
+		{Name: "iOS", Sources: []cleanup.Source{sims, runtimes, dd, folder("SwiftUI Previews"), missing("CocoaPods cache"), missing("CocoaPods home")}},
+		{Name: "Android", Sources: []cleanup.Source{folder("System images"), missing("Android Studio"), folder("Gradle caches"), folder("Gradle wrapper"), folder("Gradle daemon")}},
 	}
 }
 
@@ -341,7 +345,7 @@ func TestSidebarGroupsAndScrolls(t *testing.T) {
 
 	// In a short window the sidebar scrolls to keep the highlighted location visible.
 	m = update(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
-	m = press(t, m, "3", "right", "right", "right") // Android › Gradle daemon
+	m = press(t, m, "3", "right", "right", "right", "right") // Android › Gradle daemon
 	if view := screen(m); !strings.Contains(view, "▸ Gradle daemon") {
 		t.Errorf("highlighted location scrolled out of view:\n%s", view)
 	}

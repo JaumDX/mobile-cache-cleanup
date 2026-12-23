@@ -51,17 +51,27 @@ type Group struct {
 	Sources []Source
 }
 
-// Defaults returns the locations the tool looks after, rooted at home,
-// grouped by platform in the order they are shown.
-func Defaults(home string) []Group {
+// Paths are the machine-specific folders Defaults needs.
+type Paths struct {
+	Home       string // the user's home folder
+	AndroidSDK string // the Android SDK, see android.SDKDir
+	AVD        string // the Android emulator definitions, see android.AVDDir
+}
+
+// Defaults returns the locations the tool looks after, grouped by platform
+// in the order they are shown.
+func Defaults(p Paths) []Group {
+	home := p.Home
 	lib := filepath.Join(home, "Library")
 	gradle := filepath.Join(home, ".gradle")
+	devices := filepath.Join(lib, "Developer", "CoreSimulator", "Devices")
 	return []Group{
 		{Name: "Flutter", Sources: []Source{
 			NewFolder("Pub cache", filepath.Join(home, ".pub-cache")),
 		}},
 		{Name: "iOS", Sources: []Source{
-			NewSimulators(filepath.Join(lib, "Developer", "CoreSimulator", "Devices")),
+			NewSimulators(devices),
+			NewSimRuntimes(devices),
 			NewFolder("DerivedData", filepath.Join(lib, "Developer", "Xcode", "DerivedData"), WithDisplayName(DerivedDataName)),
 			NewFolder("SwiftUI Previews", filepath.Join(lib, "Developer", "Xcode", "UserData", "Previews")),
 			NewFolder("CocoaPods cache", filepath.Join(lib, "Caches", "CocoaPods")),
@@ -69,6 +79,7 @@ func Defaults(home string) []Group {
 		}},
 		{Name: "Android", Sources: []Source{
 			// ~/Library/Caches/Google also holds Chrome's cache: only AndroidStudio* is ours.
+			NewSystemImages(p.AndroidSDK, p.AVD),
 			NewFolder("Android Studio", filepath.Join(lib, "Caches", "Google"), WithPrefix("AndroidStudio")),
 			NewFolder("Gradle caches", filepath.Join(gradle, "caches")),
 			NewFolder("Gradle wrapper", filepath.Join(gradle, "wrapper", "dists")),

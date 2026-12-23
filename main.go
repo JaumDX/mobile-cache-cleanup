@@ -10,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"mobile-cache-cleanup/internal/android"
 	"mobile-cache-cleanup/internal/cleanup"
 	"mobile-cache-cleanup/internal/tui"
 )
@@ -30,7 +31,13 @@ func run() error {
 		return fmt.Errorf("find home directory: %w", err)
 	}
 
-	if _, err := tea.NewProgram(tui.New(ctx, cleanup.Defaults(home))).Run(); err != nil {
+	locations := cleanup.Defaults(cleanup.Paths{
+		Home:       home,
+		AndroidSDK: android.SDKDir(home, os.Getenv),
+		AVD:        android.AVDDir(home, os.Getenv),
+	})
+
+	if _, err := tea.NewProgram(tui.New(ctx, locations)).Run(); err != nil {
 		return fmt.Errorf("run tui: %w", err)
 	}
 	return nil

@@ -15,10 +15,13 @@ Layout:
 - `internal/cleanup`: the `Source` interface (a cache location: `Scan`, `Delete`) and `Item`.
   `Defaults(home)` lists the locations shown, grouped by platform (`Group`: Flutter, iOS, Android).
   `Folder` is the generic source whose items are a folder's direct children (`WithPrefix` limits
-  it to children with a given name prefix). `Simulators` adapts `internal/simulator`.
+  it to children with a given name prefix). `Simulators` and `SimRuntimes` adapt `internal/simulator`; `SystemImages` adapts `internal/android`.
+  `Paths` carries the machine-specific folders (home, Android SDK, AVD folder) that `main.go` resolves.
 - `internal/tui`: Bubble Tea model (`tui.go`: state and keys) and rendering (`view.go`).
   The only package that imports Charm libraries. It only talks to `cleanup.Source`.
-- `internal/simulator`: finds Xcode simulator devices, reads their `device.plist`, deletes via `simctl`.
+- `internal/simulator`: finds Xcode simulator devices (reads `device.plist`) and runtimes
+  (`simctl runtime list -j`), and deletes both via `simctl`.
+- `internal/android`: finds the Android SDK, its emulator system images, and which AVDs use them.
 - `internal/diskusage`: measures directory sizes (allocated blocks, like `du`) and formats bytes.
 
 To add a cache location: if "delete a child folder" is right for it, add a `cleanup.NewFolder(...)`
@@ -75,6 +78,9 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
   `cleanup.Source`. Test validation helpers directly, never `simulator.Delete`.
 - `Folder.Delete` only removes a direct child of its root (never the root, a parent, a deeper path
   or a relative path). Symlinked children are removed as links; their targets are left alone.
+- `SystemImages.Delete` only removes a folder exactly `<api>/<tag>/<abi>` below `system-images`,
+  then removes parent folders only if they are empty.
+- Simulator runtimes live in system-managed storage: never touch their files, only `simctl runtime delete <UUID>`.
 - A `Folder` with `WithPrefix` neither lists nor deletes children outside the prefix.
 - Scans check that a location exists before walking it, and report a missing one as `ErrNotFound`.
 - Report what would be or was removed, and the space reclaimed.

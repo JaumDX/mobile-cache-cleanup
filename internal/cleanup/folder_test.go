@@ -209,11 +209,14 @@ func TestFolderWithPrefix(t *testing.T) {
 
 func TestDefaults(t *testing.T) {
 	home := t.TempDir()
-	groups := Defaults(home)
+	groups := Defaults(Paths{Home: home, AndroidSDK: filepath.Join(home, "sdk"), AVD: filepath.Join(home, "avd")})
 	var names []string
 	for _, g := range groups {
 		names = append(names, g.Name)
 		for _, s := range g.Sources {
+			if _, ok := s.(*SimRuntimes); ok {
+				continue // managed by simctl, not a folder
+			}
 			rel, err := filepath.Rel(home, s.Path())
 			if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 				t.Errorf("%s/%s path %s is not strictly inside home", g.Name, s.Name(), s.Path())

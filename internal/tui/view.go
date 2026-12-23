@@ -336,7 +336,7 @@ func (m Model) selectionView() string {
 	}
 	if len(warned) > 0 {
 		b.WriteString("\n")
-		line := fmt.Sprintf("  ! Deleting may fail for %s", strings.Join(warned, ", "))
+		line := fmt.Sprintf("  ! Check before deleting: %s", strings.Join(warned, ", "))
 		b.WriteString(warnStyle.Render(truncate(line, width)))
 	}
 	b.WriteString("\n")
