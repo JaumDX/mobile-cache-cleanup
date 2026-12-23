@@ -9,7 +9,7 @@ import (
 )
 
 // Simulators is the Source for Xcode simulator devices. Devices are deleted
-// with `xcrun simctl delete` (see ADR 0003), not by removing their folders.
+// with `xcrun simctl delete`, not by removing their folders.
 type Simulators struct {
 	dir string
 }
