@@ -54,16 +54,22 @@ func newFakes() (sims, dd, missing *fakeSource) {
 	return sims, dd, missing
 }
 
-// newLoadedModel returns a 120x40 model with every location scanned.
-func newLoadedModel(t *testing.T, sources ...*fakeSource) Model {
+// newLoadedModel returns a 120x40 model with every location scanned. The
+// sources are grouped as iOS (sims, dd) and Android (missing), mirroring the
+// real layout closely enough to exercise grouping.
+func newLoadedModel(t *testing.T, sims, dd, missing *fakeSource) Model {
 	t.Helper()
-	srcs := make([]cleanup.Source, len(sources))
-	for i, s := range sources {
-		srcs[i] = s
-	}
-	m := New(context.Background(), srcs)
+	return loadGroups(t, []cleanup.Group{
+		{Name: "iOS", Sources: []cleanup.Source{sims, dd}},
+		{Name: "Android", Sources: []cleanup.Source{missing}},
+	})
+}
+
+func loadGroups(t *testing.T, groups []cleanup.Group) Model {
+	t.Helper()
+	m := New(context.Background(), groups)
 	m = update(t, m, tea.WindowSizeMsg{Width: 120, Height: 40})
-	for i := range srcs {
+	for i := range m.cats {
 		m = update(t, m, m.scan(i)())
 	}
 	return m
@@ -163,9 +169,13 @@ func TestSwitchLocationKeepsCursor(t *testing.T) {
 	if m.cur != 0 || m.table.Cursor() != 2 {
 		t.Errorf("back on Simulators: cur = %d cursor = %d, want 0 and 2", m.cur, m.table.Cursor())
 	}
-	m = press(t, m, "2")
-	if m.cur != 1 {
-		t.Errorf("after 2: cur = %d, want 1", m.cur)
+	m = press(t, m, "2") // Android group
+	if m.cur != 2 {
+		t.Errorf("after 2: cur = %d, want 2 (first Android location)", m.cur)
+	}
+	m = press(t, m, "1") // iOS group
+	if m.cur != 0 {
+		t.Errorf("after 1: cur = %d, want 0", m.cur)
 	}
 }
 
@@ -199,7 +209,7 @@ func TestSelectAcrossLocations(t *testing.T) {
 func TestMissingLocationIgnoresSelectKeys(t *testing.T) {
 	sims, dd, missing := newFakes()
 	m := newLoadedModel(t, sims, dd, missing)
-	m = press(t, m, "3", "space", "a", "d")
+	m = press(t, m, "2", "space", "a", "d")
 	if len(m.selected) != 0 || m.mode != modeBrowse {
 		t.Errorf("missing location: selected = %d, mode = %v; want 0, browse", len(m.selected), m.mode)
 	}
@@ -215,8 +225,7 @@ func TestDeleteCanBeCancelled(t *testing.T) {
 	view := screen(m)
 	for _, want := range []string{
 		"Delete 2 items and free 4.6 GB? This cannot be undone.",
-		"• Simulators: 1 item, 3.4 GB",
-		"• DerivedData: 1 item, 1.2 GB",
+		"• iOS: 2 items, 4.6 GB (Simulators 1, DerivedData 1)",
 	} {
 		if !strings.Contains(view, want) {
 			t.Errorf("confirm prompt missing %q:\n%s", want, view)
@@ -279,7 +288,7 @@ func TestDeleteReportsFailures(t *testing.T) {
 	sims.fail = map[string]error{"SIM-3": errors.New("device is booted")}
 	m := newLoadedModel(t, sims, dd, missing)
 	m = press(t, m, "a", "d")
-	if view := screen(m); !strings.Contains(view, "Apple Watch is running; deleting it may fail") {
+	if view := screen(m); !strings.Contains(view, "Deleting may fail for Apple Watch (running)") {
 		t.Errorf("confirm prompt should warn about running simulators:\n%s", view)
 	}
 
@@ -289,7 +298,7 @@ func TestDeleteReportsFailures(t *testing.T) {
 	if !strings.Contains(status, "Deleted 2 items") {
 		t.Errorf("status should report the successes: %q", status)
 	}
-	if !strings.Contains(status, "Could not delete Apple Watch (Simulators): device is booted") {
+	if !strings.Contains(status, "Could not delete Apple Watch (iOS › Simulators): device is booted") {
 		t.Errorf("status should report the failure: %q", status)
 	}
 }
@@ -305,15 +314,57 @@ func TestRescanDropsVanishedSelections(t *testing.T) {
 	}
 }
 
+// fullGroups mirrors cleanup.Defaults: 3 platforms, 10 locations.
+func fullGroups() []cleanup.Group {
+	sims, dd, _ := newFakes()
+	folder := func(name string) *fakeSource {
+		return &fakeSource{name: name, items: []cleanup.Item{
+			{ID: name + "-1", Name: name + " item", Detail: "today", Path: "/fake/" + name + "/1", Size: 1_000_000},
+		}}
+	}
+	missing := func(name string) *fakeSource { return &fakeSource{name: name, scanErr: cleanup.ErrNotFound} }
+	return []cleanup.Group{
+		{Name: "Flutter", Sources: []cleanup.Source{folder("Pub cache")}},
+		{Name: "iOS", Sources: []cleanup.Source{sims, dd, folder("SwiftUI Previews"), missing("CocoaPods cache"), missing("CocoaPods home")}},
+		{Name: "Android", Sources: []cleanup.Source{missing("Android Studio"), folder("Gradle caches"), folder("Gradle wrapper"), folder("Gradle daemon")}},
+	}
+}
+
+func TestSidebarGroupsAndScrolls(t *testing.T) {
+	m := loadGroups(t, fullGroups())
+	view := screen(m)
+	for _, want := range []string{"Flutter", "iOS", "Android", "Pub cache", "Gradle daemon"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("120x40 view missing %q:\n%s", want, view)
+		}
+	}
+
+	// In a short window the sidebar scrolls to keep the highlighted location visible.
+	m = update(t, m, tea.WindowSizeMsg{Width: 80, Height: 20})
+	m = press(t, m, "3", "right", "right", "right") // Android › Gradle daemon
+	if view := screen(m); !strings.Contains(view, "▸ Gradle daemon") {
+		t.Errorf("highlighted location scrolled out of view:\n%s", view)
+	}
+	if view := screen(m); !strings.Contains(view, "Android › Gradle daemon") {
+		t.Errorf("panel title should name the platform:\n%s", view)
+	}
+}
+
 func TestViewFitsWindow(t *testing.T) {
 	sizes := []struct{ w, h int }{{80, 20}, {100, 30}, {160, 50}}
 	for _, sz := range sizes {
-		sims, dd, missing := newFakes()
-		m := newLoadedModel(t, sims, dd, missing)
+		m := loadGroups(t, fullGroups())
 		m = update(t, m, tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
 		for _, state := range []string{"browse", "confirm"} {
 			if state == "confirm" {
-				m = press(t, m, "a", "tab", "a", "d")
+				// Select something in every location that has items.
+				for range m.cats {
+					m = press(t, m, "a", "tab")
+				}
+				m = press(t, m, "d")
+				if m.mode != modeConfirm {
+					t.Fatalf("mode = %v, want confirm", m.mode)
+				}
 			}
 			lines := strings.Split(m.View().Content, "\n")
 			if len(lines) > sz.h {

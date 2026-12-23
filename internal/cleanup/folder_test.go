@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,7 +24,7 @@ func writeFile(t *testing.T, path string, size int) {
 }
 
 func TestFolderScanMissingRoot(t *testing.T) {
-	f := NewFolder("Missing", filepath.Join(t.TempDir(), "nope"), nil)
+	f := NewFolder("Missing", filepath.Join(t.TempDir(), "nope"))
 	if _, err := f.Scan(context.Background()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Scan of missing root = %v, want ErrNotFound", err)
 	}
@@ -32,7 +33,7 @@ func TestFolderScanMissingRoot(t *testing.T) {
 func TestFolderScanRootIsFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "file")
 	writeFile(t, path, 10)
-	if _, err := NewFolder("File", path, nil).Scan(context.Background()); err == nil || errors.Is(err, ErrNotFound) {
+	if _, err := NewFolder("File", path).Scan(context.Background()); err == nil || errors.Is(err, ErrNotFound) {
 		t.Fatalf("Scan of a file root = %v, want a non-ErrNotFound error", err)
 	}
 }
@@ -44,7 +45,7 @@ func TestFolderScan(t *testing.T) {
 	writeFile(t, filepath.Join(root, "loose-file.log"), 1024)
 	writeFile(t, filepath.Join(root, ".DS_Store"), 1024)
 
-	f := NewFolder("DerivedData", root, DerivedDataName)
+	f := NewFolder("DerivedData", root, WithDisplayName(DerivedDataName))
 	items, err := f.Scan(context.Background())
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
@@ -72,7 +73,7 @@ func TestFolderDelete(t *testing.T) {
 	writeFile(t, filepath.Join(root, "keep", "f"), 10)
 	writeFile(t, filepath.Join(root, "remove", "deep", "f"), 10)
 
-	f := NewFolder("Test", root, nil)
+	f := NewFolder("Test", root)
 	if err := f.Delete(context.Background(), Item{Path: filepath.Join(root, "remove")}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -97,7 +98,7 @@ func TestFolderDeleteSymlinkKeepsTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := NewFolder("Test", root, nil).Delete(context.Background(), Item{Path: link}); err != nil {
+	if err := NewFolder("Test", root).Delete(context.Background(), Item{Path: link}); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 	if _, err := os.Lstat(link); !errors.Is(err, os.ErrNotExist) {
@@ -114,7 +115,7 @@ func TestFolderDeleteRefusesOutsideRoot(t *testing.T) {
 	writeFile(t, filepath.Join(root, "child", "grandchild", "f"), 10)
 	writeFile(t, filepath.Join(base, "sibling", "f"), 10)
 
-	f := NewFolder("Test", root, nil)
+	f := NewFolder("Test", root)
 	refused := []string{
 		root,                                 // the root itself
 		root + string(filepath.Separator),    // root with trailing slash
@@ -171,5 +172,55 @@ func TestAge(t *testing.T) {
 		if got := Age(now.Add(-tt.ago), now); got != tt.want {
 			t.Errorf("Age(-%v) = %q, want %q", tt.ago, got, tt.want)
 		}
+	}
+}
+
+func TestFolderWithPrefix(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "AndroidStudio2025.1", "f"), 4096)
+	writeFile(t, filepath.Join(root, "AndroidStudio2025.2", "f"), 4096)
+	writeFile(t, filepath.Join(root, "Chrome", "precious"), 4096)
+
+	f := NewFolder("Android Studio", root, WithPrefix("AndroidStudio"))
+	items, err := f.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("Scan returned %d items, want only the 2 AndroidStudio folders: %+v", len(items), items)
+	}
+	for _, it := range items {
+		if it.ID == "Chrome" {
+			t.Errorf("Chrome listed as an Android Studio item")
+		}
+	}
+
+	// Even a hand-made Item pointing at Chrome must be refused.
+	if err := f.Delete(context.Background(), Item{Path: filepath.Join(root, "Chrome")}); err == nil {
+		t.Errorf("Delete(Chrome) = nil, want refusal")
+	}
+	if _, err := os.Stat(filepath.Join(root, "Chrome", "precious")); err != nil {
+		t.Errorf("Chrome was touched: %v", err)
+	}
+	if err := f.Delete(context.Background(), items[0]); err != nil {
+		t.Errorf("Delete(%s): %v", items[0].ID, err)
+	}
+}
+
+func TestDefaults(t *testing.T) {
+	home := t.TempDir()
+	groups := Defaults(home)
+	var names []string
+	for _, g := range groups {
+		names = append(names, g.Name)
+		for _, s := range g.Sources {
+			rel, err := filepath.Rel(home, s.Path())
+			if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+				t.Errorf("%s/%s path %s is not strictly inside home", g.Name, s.Name(), s.Path())
+			}
+		}
+	}
+	if got := strings.Join(names, ","); got != "Flutter,iOS,Android" {
+		t.Errorf("groups = %s, want Flutter,iOS,Android", got)
 	}
 }

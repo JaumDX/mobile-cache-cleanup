@@ -120,7 +120,7 @@ func (m Model) View() tea.View {
 	width := max(m.width, minWidth)
 	boxH, _, _ := m.bodySize()
 
-	sidebar := boxStyle.Width(sidebarWidth).Height(boxH).Render(m.sidebarView())
+	sidebar := boxStyle.Width(sidebarWidth).Height(boxH).Render(m.sidebarView(boxH - 2))
 	panel := boxStyle.Width(width - sidebarWidth).Height(boxH).Render(m.panelView())
 
 	var b strings.Builder
@@ -158,50 +158,75 @@ func (m Model) headerView() string {
 	return b.String()
 }
 
-// sidebarView lists the locations with their size and selection.
-func (m Model) sidebarView() string {
+// sidebarView lists the locations grouped by platform, with their size and
+// selection. If they do not fit in height lines, it scrolls to keep the
+// highlighted location in view.
+func (m Model) sidebarView(height int) string {
 	const inner = sidebarWidth - 4
 	const sizeCol = 9
 	nameCol := inner - 2 - sizeCol
 
-	var b strings.Builder
-	b.WriteString(boldStyle.Render("Locations"))
-	b.WriteString("\n\n")
-	for i, c := range m.cats {
-		marker := "  "
-		if i == m.cur {
-			marker = "▸ "
+	var lines []string
+	curLine := 0
+	for gi, group := range m.groups {
+		if gi > 0 {
+			lines = append(lines, "")
 		}
-		var size string
-		switch c.state {
-		case catScanning:
-			size = m.spinner.View()
-		case catMissing:
-			size = "not found"
-		case catFailed:
-			size = "error"
-		default:
-			size = diskusage.Format(c.total)
+		total, scanning := int64(0), false
+		for _, c := range m.cats {
+			if c.group == gi {
+				total += c.total
+				scanning = scanning || c.state == catScanning
+			}
 		}
-		line := fmt.Sprintf("%s%-*s%*s", marker, nameCol, truncate(c.src.Name(), nameCol), sizeCol, size)
-		switch {
-		case i == m.cur:
-			b.WriteString(activeStyle.Render(line))
-		case c.state == catMissing:
-			b.WriteString(dimStyle.Render(line))
-		default:
-			b.WriteString(line)
+		groupSize := diskusage.Format(total)
+		if scanning {
+			groupSize = m.spinner.View()
 		}
-		b.WriteString("\n")
+		lines = append(lines, fmt.Sprintf("%s%s",
+			boldStyle.Render(fmt.Sprintf("%-*s", inner-sizeCol, group)),
+			dimStyle.Render(fmt.Sprintf("%*s", sizeCol, groupSize))))
 
-		if n, size := m.selectedIn(i); n > 0 {
-			b.WriteString(pickedStyle.Render(fmt.Sprintf("  ✓ %d selected · %s", n, diskusage.Format(size))))
-			b.WriteString("\n")
+		for i, c := range m.cats {
+			if c.group != gi {
+				continue
+			}
+			marker := "  "
+			if i == m.cur {
+				marker = "▸ "
+				curLine = len(lines)
+			}
+			var size string
+			switch c.state {
+			case catScanning:
+				size = m.spinner.View()
+			case catMissing:
+				size = "not found"
+			case catFailed:
+				size = "error"
+			default:
+				size = diskusage.Format(c.total)
+			}
+			line := fmt.Sprintf("%s%-*s%*s", marker, nameCol, truncate(c.src.Name(), nameCol), sizeCol, size)
+			switch {
+			case i == m.cur:
+				lines = append(lines, activeStyle.Render(line))
+			case c.state == catMissing:
+				lines = append(lines, dimStyle.Render(line))
+			default:
+				lines = append(lines, line)
+			}
+			if n, size := m.selectedIn(i); n > 0 {
+				lines = append(lines, pickedStyle.Render(fmt.Sprintf("  ✓ %d selected · %s", n, diskusage.Format(size))))
+			}
 		}
 	}
-	b.WriteString("\n")
-	b.WriteString(dimStyle.Render("tab or ←→ to switch"))
-	return b.String()
+
+	if len(lines) > height {
+		start := min(max(curLine-height/2, 0), len(lines)-height)
+		lines = lines[start : start+height]
+	}
+	return strings.Join(lines, "\n")
 }
 
 // panelView shows the highlighted location's items.
@@ -209,7 +234,7 @@ func (m Model) panelView() string {
 	c := m.cats[m.cur]
 	_, innerW, _ := m.bodySize()
 	var b strings.Builder
-	b.WriteString(boldStyle.Render(c.src.Name()))
+	b.WriteString(boldStyle.Render(m.label(m.cur)))
 	if c.state == catReady {
 		b.WriteString(dimStyle.Render(fmt.Sprintf(" · %s · %s", plural(len(c.items), "item"), diskusage.Format(c.total))))
 	}
@@ -279,17 +304,40 @@ func (m Model) selectionView() string {
 	var b strings.Builder
 	b.WriteString(warnStyle.Render(fmt.Sprintf("Delete %s and free %s? This cannot be undone.",
 		plural(len(targets), "item"), diskusage.Format(total))))
-	for ci := range m.cats {
-		if n, size := m.selectedIn(ci); n > 0 {
-			b.WriteString("\n")
-			fmt.Fprintf(&b, "  • %s: %s, %s", m.cats[ci].src.Name(), plural(n, "item"), diskusage.Format(size))
+	// One line per platform, naming its locations, so the prompt stays short
+	// however many locations are involved.
+	width := max(m.width, minWidth)
+	for gi, group := range m.groups {
+		var n int
+		var size int64
+		var parts []string
+		for ci, c := range m.cats {
+			if c.group != gi {
+				continue
+			}
+			if cn, csize := m.selectedIn(ci); cn > 0 {
+				n += cn
+				size += csize
+				parts = append(parts, fmt.Sprintf("%s %d", c.src.Name(), cn))
+			}
 		}
+		if n == 0 {
+			continue
+		}
+		b.WriteString("\n")
+		line := fmt.Sprintf("  • %s: %s, %s (%s)", group, plural(n, "item"), diskusage.Format(size), strings.Join(parts, ", "))
+		b.WriteString(truncate(line, width))
 	}
+	var warned []string
 	for _, t := range targets {
 		if t.item.Warning != "" {
-			b.WriteString("\n")
-			b.WriteString(warnStyle.Render(fmt.Sprintf("  ! %s is %s; deleting it may fail.", t.item.Name, t.item.Warning)))
+			warned = append(warned, fmt.Sprintf("%s (%s)", t.item.Name, t.item.Warning))
 		}
+	}
+	if len(warned) > 0 {
+		b.WriteString("\n")
+		line := fmt.Sprintf("  ! Deleting may fail for %s", strings.Join(warned, ", "))
+		b.WriteString(warnStyle.Render(truncate(line, width)))
 	}
 	b.WriteString("\n")
 	b.WriteString(warnStyle.Render("Press y to delete, n to cancel."))
@@ -316,7 +364,7 @@ func (m Model) helpLine() string {
 	case modeDeleting:
 		return "please wait…"
 	default:
-		return "↑↓ move · ←→ location · space select · a all · d delete · r rescan · q quit"
+		return fmt.Sprintf("↑↓ move · ←→ location · 1-%d platform · space select · a all · d delete · r rescan · q quit", len(m.groups))
 	}
 }
 

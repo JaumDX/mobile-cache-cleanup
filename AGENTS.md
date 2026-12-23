@@ -13,15 +13,17 @@ Layout:
 
 - `main.go`: entry point. Sets up the context, builds the sources and starts the TUI. Keep it thin.
 - `internal/cleanup`: the `Source` interface (a cache location: `Scan`, `Delete`) and `Item`.
-  `Defaults(home)` lists the locations shown, in order. `Folder` is the generic source whose items
-  are a folder's direct children. `Simulators` adapts `internal/simulator`.
+  `Defaults(home)` lists the locations shown, grouped by platform (`Group`: Flutter, iOS, Android).
+  `Folder` is the generic source whose items are a folder's direct children (`WithPrefix` limits
+  it to children with a given name prefix). `Simulators` adapts `internal/simulator`.
 - `internal/tui`: Bubble Tea model (`tui.go`: state and keys) and rendering (`view.go`).
   The only package that imports Charm libraries. It only talks to `cleanup.Source`.
 - `internal/simulator`: finds Xcode simulator devices, reads their `device.plist`, deletes via `simctl`.
 - `internal/diskusage`: measures directory sizes (allocated blocks, like `du`) and formats bytes.
 
 To add a cache location: if "delete a child folder" is right for it, add a `cleanup.NewFolder(...)`
-line to `Defaults`. If it needs special listing or a tool's own delete command (like simulators),
+line to the right platform group in `Defaults`. If its folder also holds things that are not caches
+(like `~/Library/Caches/Google`, which also holds Chrome), use `WithPrefix`. If it needs special listing or a tool's own delete command (like simulators),
 write a new `Source`, with tool-specific code in its own package. See ADR 0004.
 
 Architecture decisions live in [`docs/adr/`](docs/adr/). Read them before making structural changes.
@@ -73,6 +75,7 @@ Before you consider a change done, run `gofmt -l .`, `go vet ./...` and `go test
   `cleanup.Source`. Test validation helpers directly, never `simulator.Delete`.
 - `Folder.Delete` only removes a direct child of its root (never the root, a parent, a deeper path
   or a relative path). Symlinked children are removed as links; their targets are left alone.
+- A `Folder` with `WithPrefix` neither lists nor deletes children outside the prefix.
 - Scans check that a location exists before walking it, and report a missing one as `ErrNotFound`.
 - Report what would be or was removed, and the space reclaimed.
 

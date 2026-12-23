@@ -45,16 +45,35 @@ type Source interface {
 	Delete(ctx context.Context, it Item) error
 }
 
-// Defaults returns the sources the tool looks after, rooted at home,
-// in the order they are shown.
-func Defaults(home string) []Source {
+// Group is a set of sources that belong to one platform, such as iOS.
+type Group struct {
+	Name    string
+	Sources []Source
+}
+
+// Defaults returns the locations the tool looks after, rooted at home,
+// grouped by platform in the order they are shown.
+func Defaults(home string) []Group {
 	lib := filepath.Join(home, "Library")
-	return []Source{
-		NewSimulators(filepath.Join(lib, "Developer", "CoreSimulator", "Devices")),
-		NewFolder("DerivedData", filepath.Join(lib, "Developer", "Xcode", "DerivedData"), DerivedDataName),
-		NewFolder("SwiftUI Previews", filepath.Join(lib, "Developer", "Xcode", "UserData", "Previews"), nil),
-		NewFolder("CocoaPods cache", filepath.Join(lib, "Caches", "CocoaPods"), nil),
-		NewFolder("CocoaPods home", filepath.Join(home, ".cocoapods"), nil),
+	gradle := filepath.Join(home, ".gradle")
+	return []Group{
+		{Name: "Flutter", Sources: []Source{
+			NewFolder("Pub cache", filepath.Join(home, ".pub-cache")),
+		}},
+		{Name: "iOS", Sources: []Source{
+			NewSimulators(filepath.Join(lib, "Developer", "CoreSimulator", "Devices")),
+			NewFolder("DerivedData", filepath.Join(lib, "Developer", "Xcode", "DerivedData"), WithDisplayName(DerivedDataName)),
+			NewFolder("SwiftUI Previews", filepath.Join(lib, "Developer", "Xcode", "UserData", "Previews")),
+			NewFolder("CocoaPods cache", filepath.Join(lib, "Caches", "CocoaPods")),
+			NewFolder("CocoaPods home", filepath.Join(home, ".cocoapods")),
+		}},
+		{Name: "Android", Sources: []Source{
+			// ~/Library/Caches/Google also holds Chrome's cache: only AndroidStudio* is ours.
+			NewFolder("Android Studio", filepath.Join(lib, "Caches", "Google"), WithPrefix("AndroidStudio")),
+			NewFolder("Gradle caches", filepath.Join(gradle, "caches")),
+			NewFolder("Gradle wrapper", filepath.Join(gradle, "wrapper", "dists")),
+			NewFolder("Gradle daemon", filepath.Join(gradle, "daemon")),
+		}},
 	}
 }
 

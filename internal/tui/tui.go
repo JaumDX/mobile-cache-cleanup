@@ -43,6 +43,7 @@ const (
 
 // category is one cache location and what its last scan found.
 type category struct {
+	group  int // index into Model.groups
 	src    cleanup.Source
 	state  catState
 	items  []cleanup.Item
@@ -86,6 +87,7 @@ type deleteDoneMsg struct {
 type Model struct {
 	ctx      context.Context
 	home     string // shown as ~ in paths
+	groups   []string
 	cats     []category
 	cur      int // highlighted location
 	selected map[selKey]bool
@@ -98,15 +100,20 @@ type Model struct {
 	height  int
 }
 
-// New returns a model for the given sources. Nothing is scanned until Init.
-func New(ctx context.Context, sources []cleanup.Source) Model {
-	cats := make([]category, len(sources))
-	for i, src := range sources {
-		cats[i] = category{src: src, state: catScanning}
+// New returns a model for the given groups of sources. Nothing is scanned until Init.
+func New(ctx context.Context, groups []cleanup.Group) Model {
+	var names []string
+	var cats []category
+	for gi, g := range groups {
+		names = append(names, g.Name)
+		for _, src := range g.Sources {
+			cats = append(cats, category{group: gi, src: src, state: catScanning})
+		}
 	}
 	m := Model{
 		ctx:      ctx,
 		home:     homeDir(),
+		groups:   names,
 		cats:     cats,
 		selected: make(map[selKey]bool),
 		spinner:  spinner.New(spinner.WithSpinner(spinner.Dot)),
@@ -213,8 +220,13 @@ func (m Model) updateBrowse(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 		m.switchTo((m.cur - 1 + len(m.cats)) % len(m.cats))
 		return m, nil, true
 	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		if i := int(k[0] - '1'); i < len(m.cats) {
-			m.switchTo(i)
+		// Jump to the first location of platform group N.
+		g := int(k[0] - '1')
+		for i, c := range m.cats {
+			if c.group == g {
+				m.switchTo(i)
+				break
+			}
 		}
 		return m, nil, true
 	case "space", "x":
@@ -411,7 +423,7 @@ func (m Model) deleteSummary(res deleteDoneMsg) string {
 	}
 	for _, f := range res.failed {
 		lines = append(lines, errStyle.Render(fmt.Sprintf("✗ Could not delete %s (%s): %v",
-			f.item.Name, m.cats[f.cat].src.Name(), f.err)))
+			f.item.Name, m.label(f.cat), f.err)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -421,6 +433,12 @@ func plural(n int, word string) string {
 		return "1 " + word
 	}
 	return fmt.Sprintf("%d %ss", n, word)
+}
+
+// label names location ci with its group, e.g. "iOS › Simulators".
+func (m Model) label(ci int) string {
+	c := m.cats[ci]
+	return fmt.Sprintf("%s › %s", m.groups[c.group], c.src.Name())
 }
 
 // homeDir returns the user's home folder, or "" if it is unknown.

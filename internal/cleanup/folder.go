@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -17,13 +18,39 @@ type Folder struct {
 	name        string
 	root        string
 	displayName func(string) string
+	include     func(string) bool
 	now         func() time.Time
 }
 
-// NewFolder returns a Source for the children of root. displayName, if not
-// nil, turns a child's file name into the name shown to the user.
-func NewFolder(name, root string, displayName func(string) string) *Folder {
-	return &Folder{name: name, root: filepath.Clean(root), displayName: displayName, now: time.Now}
+// FolderOption customises a Folder.
+type FolderOption func(*Folder)
+
+// WithDisplayName turns a child's file name into the name shown to the user.
+func WithDisplayName(fn func(string) string) FolderOption {
+	return func(f *Folder) { f.displayName = fn }
+}
+
+// WithPrefix limits the folder to children whose names start with prefix.
+// Other children are neither listed nor deletable. Use it when the root also
+// holds things that are not ours to clean, like Chrome next to Android Studio.
+func WithPrefix(prefix string) FolderOption {
+	return func(f *Folder) {
+		f.include = func(name string) bool { return strings.HasPrefix(name, prefix) }
+	}
+}
+
+// NewFolder returns a Source for the children of root.
+func NewFolder(name, root string, opts ...FolderOption) *Folder {
+	f := &Folder{name: name, root: filepath.Clean(root), now: time.Now}
+	for _, opt := range opts {
+		opt(f)
+	}
+	return f
+}
+
+// includes reports whether a child with this file name belongs to the folder.
+func (f *Folder) includes(name string) bool {
+	return name != ".DS_Store" && (f.include == nil || f.include(name))
 }
 
 // Name implements Source.
@@ -52,7 +79,7 @@ func (f *Folder) Scan(ctx context.Context) ([]Item, error) {
 	now := f.now()
 	items := make([]Item, 0, len(entries))
 	for _, e := range entries {
-		if e.Name() == ".DS_Store" {
+		if !f.includes(e.Name()) {
 			continue
 		}
 		it := Item{
@@ -97,6 +124,9 @@ func (f *Folder) checkChild(path string) error {
 	base := filepath.Base(clean)
 	if !filepath.IsAbs(clean) || filepath.Dir(clean) != f.root || base == "." || base == ".." || base == string(filepath.Separator) {
 		return fmt.Errorf("refusing to delete %q: not inside %s", path, f.root)
+	}
+	if !f.includes(base) {
+		return fmt.Errorf("refusing to delete %q: not one of the %s items", path, f.name)
 	}
 	return nil
 }
